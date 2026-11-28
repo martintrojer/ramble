@@ -96,14 +96,18 @@ terminal's own selection. `[mouse] enabled = false` hands the mouse back.
 pane, like
 [vim-tmux-navigator](https://github.com/christoomey/vim-tmux-navigator).
 `[keys] pane_nav = false` unbinds them. ramble is inside tmux when `$TMUX`
-and `$TMUX_PANE` are set, and inside rex when `$REX_SESSION` and
-`$REX_BLOCK` are (rex runs from `$REX_BIN_DIR` when set, else `$PATH`);
-with both, `$TERM_PROGRAM` picks the inner one. vim-tmux-navigator only forwards
+and `$TMUX_PANE` are set, and inside rex when `$REX_BLOCK` is (rex runs
+from `$REX_BIN_DIR` when set, else `$PATH`); with both, `$TERM_PROGRAM`
+picks the inner one. vim-tmux-navigator only forwards
 these keys to panes it thinks run vim; add ramble to its pattern:
 
 ```tmux
 set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|debrief|ramble)(diff)?(-wrapped)?'
 ```
+
+If you bind `ctrl+h/j/k/l` in `~/.config/rex/init.lua` to move between
+rex panes, let them pass through when the foreground process is `ramble`
+(or `debrief`), as you do for `nvim`.
 
 ## Following your editor
 

@@ -202,14 +202,13 @@ fn an_auto_sidebar_peeks_instead_of_handing_off() {
 fn inside_rex_edges_move_the_rex_focus() {
     let mut t = start(config(SidebarMode::Split, SidebarSide::Left), false);
     t.app = t.app.with_env(|k| match k {
-        "REX_SESSION" => Some("session:s".into()),
         "REX_BLOCK" => Some("block:b".into()),
         _ => None,
     });
     t.app.handle_key(ctrl('l'));
     assert_eq!(
         t.tmux(),
-        ["rex --autostart=false focus -s session:s right"],
+        ["rex --autostart=false focus right"],
         "right of the content"
     );
     t.app.handle_key(ctrl('h'));
@@ -217,7 +216,7 @@ fn inside_rex_edges_move_the_rex_focus() {
     assert_eq!(t.app.focus(), Focus::Files);
     assert_eq!(
         t.tmux(),
-        ["rex --autostart=false focus -s session:s left"],
+        ["rex --autostart=false focus left"],
         "left of the sidebar"
     );
     assert_eq!(t.app.status(), "");

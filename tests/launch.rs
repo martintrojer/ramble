@@ -455,14 +455,10 @@ fn leader_shift_o_in_rex_splits_beside_rambles_block() {
     let (dir, app, calls) = launch_app(no_lsp(), true, Exit::Code(0));
     let mut app = app
         .with_env(|k| {
-            [
-                ("REX_SESSION", "session:s"),
-                ("REX_BLOCK", "block:b"),
-                ("VISUAL", "nvim"),
-            ]
-            .iter()
-            .find(|(n, _)| *n == k)
-            .map(|(_, v)| v.to_string())
+            [("REX_BLOCK", "block:b"), ("VISUAL", "nvim")]
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
         })
         .with_pane_runner(|_| Ok(Exit::Code(2)));
     goto(&mut app, "line five");
@@ -479,8 +475,6 @@ fn leader_shift_o_in_rex_splits_beside_rambles_block() {
             "rex",
             "--autostart=false",
             "split",
-            "-s",
-            "session:s",
             "-b",
             "block:b",
             "--split=right",
