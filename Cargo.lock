@@ -499,9 +499,9 @@ dependencies = [
 
 [[package]]
 name = "debrief-follow"
-version = "0.6.6"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a3f1ca63f63a06bd7ef03505cfc1f3ff9e5c2fb8fd2efe7e02edc2aaaceedce"
+checksum = "2796cc71e58c5fc721e17ad21ffcb655fdec9ff150d5b444a440710dfadaa3ba"
 dependencies = [
  "rustix",
  "serde_json",
@@ -509,9 +509,9 @@ dependencies = [
 
 [[package]]
 name = "debrief-review"
-version = "0.6.6"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc67e4fa7801c35a5d849ffddefb799b3e6565ac02d36a383e46dd3c8f0c613c"
+checksum = "f63505913862f46e0d2ccd75059f622ae67e36d1bdc727f9b7f44ac995112a06"
 dependencies = [
  "blake3",
  "dirs",
