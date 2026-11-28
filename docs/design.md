@@ -224,7 +224,8 @@ the overlay is the reference and this section only covers behaviour.
   Overflow wraps into columns, then `… N more`. A test fails if a pending
   prefix has no rows. `[keys] clue = false` turns it off.
 - **Pane navigation:** `C-h/j/k/l` are `C-w h/j/k/l`; at an edge inside tmux
-  they run `tmux select-pane`. `[keys] pane_nav = false` unbinds them.
+  or rex they run `tmux select-pane` or `rex focus`. `[keys] pane_nav = false`
+  unbinds them.
 
 ## Sidebar
 
@@ -312,9 +313,10 @@ root in the user cache dir, never into the repo.
 
 A launcher binds a key to a command. Running one suspends the TUI, runs the
 command in the restored terminal, waits, then resumes and reloads the page.
-A `follow = true` launcher inside tmux instead runs as
-`tmux split-window -h -t $TMUX_PANE -c <cwd> -- <argv>` with the TUI up, and starts following
-(below); outside tmux it runs as usual. The defaults are the editor on
+A `follow = true` launcher inside tmux or rex instead runs as
+`tmux split-window -h -t $TMUX_PANE -c <cwd> -- <argv>` or
+`rex split -b $REX_BLOCK --split=right -c <cwd> -- <argv>` with the TUI up,
+and starts following (below); outside both it runs as usual. The defaults are the editor on
 `<leader>o` and the same with `follow = true` on `<leader>O` (`edit-follow`):
 
 ```toml
@@ -348,9 +350,9 @@ removes one. `:Launch <name>` runs one by name.
 `debrief-follow-<uid>/<scope>.ramble.<pid>.sock` under
 `$XDG_RUNTIME_DIR` (else `$TMPDIR`, else `/tmp`). Editor hooks and
 `--goto` write `<line> <absolute path>` lines to it. The scope is the tmux
-window (`t<server pid>w<window id>`, looked up once), or `any` outside
-tmux. Senders reach their own scope plus `any`, and a sender outside tmux
-reaches everything; senders refuse a socket directory that isn't ours
+window (`t<server pid>w<window id>`) or rex window (`r<hash>`), looked up
+once, or `any` outside both. Senders reach their own scope plus `any`, and a
+sender outside both reaches everything; senders refuse a socket directory that isn't ours
 and 0700. A key, click, scroll or paste starts a 2 s grace window in
 which updates are dropped, as they are outside Normal mode or with a key
 sequence half typed. A drop

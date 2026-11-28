@@ -21,7 +21,7 @@ notebook: backlinks, full-text search and tags with no setup.
   alerts, LaTeX drawn as Unicode, folded front matter.
 - **Your fingers already know it.** Vim motions, search, marks, visual mode
   and `y` (copying the markdown source, over OSC 52, so it works through
-  SSH and tmux). Press `g?` for every key and pause mid-sequence for hints.
+  SSH, tmux and rex). Press `g?` for every key and pause mid-sequence for hints.
 - **It never touches your files.** `<leader>o` opens `$EDITOR` at the line
   you're on, and ramble reloads when you're back.
 - **It previews while you write.** In a tmux or rex split beside your editor it

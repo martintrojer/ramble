@@ -181,7 +181,7 @@
 # [mouse]
 
 # Click, double-click, drag to copy, wheel. Shift+drag still makes a native
-# terminal selection; false leaves the mouse to the terminal/tmux.
+# terminal selection; false leaves the mouse to the terminal/tmux/rex.
 # enabled = true
 
 
