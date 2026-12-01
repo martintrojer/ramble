@@ -50,6 +50,15 @@ are on the [releases page](https://github.com/martintrojer/ramble/releases), or 
 [mise](https://mise.jdx.dev): `mise use -g github:martintrojer/ramble`. From a
 checkout: `cargo install --path . --bin ramble`.
 
+With Nix (use `github:martintrojer/ramble/vVERSION` to pin a release):
+
+```sh
+nix profile install github:martintrojer/ramble
+```
+
+The flake provides `ramble`, `ramble-debug`, an overlay (`overlays.default`),
+and a dev shell (`nix develop`).
+
 ## Use
 
 ```sh
