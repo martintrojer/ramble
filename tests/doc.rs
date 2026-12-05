@@ -837,3 +837,173 @@ fn explicit_heading_ids_are_slugs_and_text_slugs_avoid_them() {
     let slugs: Vec<_> = doc.headings.iter().map(|h| h.slug.as_str()).collect();
     assert_eq!(slugs, ["a", "a-1", "a-2", "a-1-1", "b", "b-1"]);
 }
+
+mod folding {
+    use ramble::doc::{Block, parse};
+
+    #[test]
+    fn block_range_matches_every_variant() {
+        let doc = parse(
+            "# H\n\npara\n\n```\nc\n```\n\n> q\n\n- l\n\n|a|\n|-|\n|b|\n\n---\n\n<div>\n\n</div>\n\n[^1]: f\n"
+                .into(),
+        );
+        let mut seen = [false; 9];
+        for b in &doc.blocks {
+            let (idx, expected) = match b {
+                Block::Heading { range, .. } => (0, range),
+                Block::Paragraph { range, .. } => (1, range),
+                Block::CodeBlock { range, .. } => (2, range),
+                Block::BlockQuote { range, .. } => (3, range),
+                Block::List { range, .. } => (4, range),
+                Block::Table { range, .. } => (5, range),
+                Block::Rule { range } => (6, range),
+                Block::Html { range } => (7, range),
+                Block::FootnoteDefinition { range, .. } => (8, range),
+            };
+            seen[idx] = true;
+            assert_eq!(b.range(), *expected);
+        }
+        assert!(seen.iter().all(|&s| s), "all 9 Block variants exercised");
+    }
+
+    #[test]
+    fn section_end_and_hidden_lines_saturate_on_usize_max() {
+        let doc = parse("# A\n\nbody\n".into());
+        assert_eq!(doc.section_end(usize::MAX), usize::MAX);
+        assert_eq!(doc.section_hidden_lines(usize::MAX), 0);
+        assert_eq!(doc.section_body_range(usize::MAX), None);
+    }
+
+    #[test]
+    fn section_end_by_level() {
+        let doc = parse("# A\n\na\n\n## B\n\nb\n\n### C\n\nc\n\n## D\n\nd\n\n# E\n\ne\n".into());
+        // blocks: A a B b C c D d E e
+        assert_eq!(doc.blocks.len(), 10);
+        assert_eq!(doc.section_end(0), 8);
+        assert_eq!(doc.section_end(2), 6);
+        assert_eq!(doc.section_end(4), 6);
+        assert_eq!(doc.section_end(6), 8);
+        assert_eq!(doc.section_end(8), 10);
+        // Non-heading and out of range.
+        assert_eq!(doc.section_end(1), 2);
+        assert_eq!(doc.section_end(99), 100);
+    }
+
+    #[test]
+    fn section_end_skips_nested_headings() {
+        let doc = parse("# A\n\n> # Q\n\n- # L\n\n## B\n".into());
+        assert_eq!(doc.section_end(0), doc.blocks.len());
+        assert!(doc.headings.len() > 2);
+    }
+
+    #[test]
+    fn body_range_stops_before_next_heading_line_and_indent() {
+        let doc = parse("# A\n\nbody\n\n  # B\n\nx\n".into());
+        let r = doc.section_body_range(0).unwrap();
+        // The heading's range includes its newline.
+        assert_eq!(r.start, 4);
+        assert_eq!(&doc.source[r.clone()], "\nbody\n\n");
+        assert_eq!(doc.source[r.end..].trim_start(), "# B\n\nx\n");
+        assert!(doc.source[r.end..].starts_with("  # B"));
+    }
+
+    #[test]
+    fn body_range_of_last_section_runs_to_source_end() {
+        let doc = parse("# A\n\nbody\n\n\n".into());
+        let r = doc.section_body_range(0).unwrap();
+        assert_eq!(r.end, doc.source.len());
+    }
+
+    #[test]
+    fn empty_body_and_non_heading_have_no_range() {
+        let doc = parse("# A\n## B\n\nb\n".into());
+        assert_eq!(doc.section_body_range(0).map(|r| r.end > 0), Some(true));
+        let doc = parse("# A\n# B\n\npara\n".into());
+        assert_eq!(doc.section_body_range(0), None);
+        assert_eq!(doc.section_hidden_lines(0), 0);
+        assert_eq!(doc.section_body_range(2), None);
+        assert_eq!(doc.section_hidden_lines(2), 0);
+        assert_eq!(doc.section_body_range(99), None);
+    }
+
+    #[test]
+    fn hidden_lines_trim_trailing_newlines() {
+        let doc = parse("# A\n\none\ntwo\n\n\n# B\n\nx\n\n\n\n".into());
+        assert_eq!(doc.section_hidden_lines(0), 2);
+        assert_eq!(doc.section_hidden_lines(2), 1);
+        let doc = parse("# A\r\n\r\none\r\ntwo\r\n".into());
+        assert_eq!(doc.section_hidden_lines(0), 2);
+    }
+
+    #[test]
+    fn hidden_lines_count_blank_lines_between_blocks() {
+        let doc = parse("# A\n\none\n\ntwo\n\n- a\n- b\n".into());
+        // one, blank, two, blank, - a, - b
+        assert_eq!(doc.section_hidden_lines(0), 6);
+    }
+
+    #[test]
+    fn enclosing_heading_is_innermost() {
+        let doc = parse("# A\n\na\n\n## B\n\nb\n\n## C\n## D\n\nd\n\n# E\n".into());
+        // A a B b C D d E = 0..8
+        assert_eq!(doc.blocks.len(), 8);
+        assert_eq!(doc.enclosing_heading(0), None);
+        assert_eq!(doc.enclosing_heading(1), Some(0));
+        assert_eq!(doc.enclosing_heading(2), Some(0));
+        assert_eq!(doc.enclosing_heading(3), Some(2));
+        // C is empty-body: D is a sibling, so D's section isn't C's.
+        assert_eq!(doc.enclosing_heading(5), Some(0));
+        assert_eq!(doc.enclosing_heading(6), Some(5));
+        // E closes everything.
+        assert_eq!(doc.enclosing_heading(7), None);
+        assert_eq!(doc.enclosing_heading(99), None);
+    }
+
+    #[test]
+    fn nested_headings_are_not_foldable() {
+        let doc = parse("> # Q\n>\n> text\n\n- # L\n\n  more\n".into());
+        for i in 0..doc.blocks.len() {
+            assert_eq!(doc.section_body_range(i), None);
+            assert_eq!(doc.enclosing_heading(i), None);
+            assert_eq!(doc.fold_key(i), None);
+        }
+    }
+
+    #[test]
+    fn fold_key_counts_duplicates_per_level_and_slug() {
+        let doc = parse("# Intro\n\na\n\n## Intro\n\nb\n\n# Intro\n\nc\n\n## Intro\n\nd\n".into());
+        let keys: Vec<_> = (0..doc.blocks.len())
+            .filter_map(|i| doc.fold_key(i))
+            .collect();
+        assert_eq!(keys.len(), 4);
+        assert_eq!(keys[0].0, 1);
+        // Auto-deduplicated slugs (`intro`, `intro-1`) already differ.
+        assert_eq!(keys[0], (1, "intro".into(), 0));
+        assert_eq!(keys[1], (2, "intro-1".into(), 0));
+        assert_eq!(keys[2], (1, "intro-2".into(), 0));
+        assert_eq!(keys[3], (2, "intro-3".into(), 0));
+        assert_eq!(doc.fold_key(1), None);
+    }
+
+    #[test]
+    fn fold_key_duplicate_explicit_ids() {
+        let doc = parse("# A {#x}\n\na\n\n# B {#x}\n\nb\n".into());
+        assert_eq!(doc.fold_key(0), Some((1, "x".into(), 0)));
+        assert_eq!(doc.fold_key(2), Some((1, "x".into(), 1)));
+    }
+
+    #[test]
+    fn fold_key_ignores_nested_headings_and_separates_levels() {
+        let doc = parse(
+            "> # Q {#q}\n>\n> # X {#x}\n\n# A {#x}\n\na\n\n## B {#x}\n\nb\n\n# C {#x}\n\nc\n"
+                .into(),
+        );
+        let keys: Vec<_> = (0..doc.blocks.len())
+            .filter_map(|i| doc.fold_key(i))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![(1, "x".into(), 0), (2, "x".into(), 0), (1, "x".into(), 1),]
+        );
+    }
+}

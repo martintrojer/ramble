@@ -313,7 +313,119 @@ fn mask(src: &str, range: Option<Range<usize>>) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(m).expect("ASCII replaced by ASCII"))
 }
 
+/// Identity of a foldable heading across reloads: `(level, slug,
+/// occurrence)`, counting earlier top-level headings with the same
+/// `(level, slug)`.
+pub type FoldKey = (u8, String, usize);
+
+impl Block {
+    /// Byte range of the whole block.
+    pub fn range(&self) -> Range<usize> {
+        match self {
+            Block::Heading { range, .. }
+            | Block::Paragraph { range, .. }
+            | Block::CodeBlock { range, .. }
+            | Block::BlockQuote { range, .. }
+            | Block::List { range, .. }
+            | Block::Table { range, .. }
+            | Block::Rule { range }
+            | Block::Html { range }
+            | Block::FootnoteDefinition { range, .. } => range.clone(),
+        }
+    }
+}
+
 impl Document {
+    /// End (exclusive block index) of the section of the top-level heading
+    /// at `block_idx`: the next top-level heading of the same or a higher
+    /// rank, or `blocks.len()`. A non-heading (or out of range) gives
+    /// `block_idx.saturating_add(1)`.
+    pub fn section_end(&self, block_idx: usize) -> usize {
+        let Some(Block::Heading { level, .. }) = self.blocks.get(block_idx) else {
+            return block_idx.saturating_add(1);
+        };
+        (block_idx + 1..self.blocks.len())
+            .find(|&j| matches!(&self.blocks[j], Block::Heading { level: l, .. } if l <= level))
+            .unwrap_or(self.blocks.len())
+    }
+
+    /// Source bytes hidden when the heading at `block_idx` is folded, from
+    /// the heading's end to the start of the line of the next section.
+    /// `None` for a non-heading or a heading with an empty body.
+    pub fn section_body_range(&self, block_idx: usize) -> Option<Range<usize>> {
+        let Some(Block::Heading { range, .. }) = self.blocks.get(block_idx) else {
+            return None;
+        };
+        let end = self.section_end(block_idx);
+        if block_idx + 1 == end {
+            return None;
+        }
+        let body_end = match self.blocks.get(end) {
+            Some(b) => {
+                let at = b.range().start;
+                self.source[..at].rfind('\n').map_or(0, |i| i + 1)
+            }
+            None => self.source.len(),
+        };
+        Some(range.end..body_end.max(range.end))
+    }
+
+    /// Lines a folded heading hides: the source lines spanned by its body
+    /// blocks, trailing newlines excluded; 0 for an empty body.
+    pub fn section_hidden_lines(&self, block_idx: usize) -> usize {
+        if !matches!(self.blocks.get(block_idx), Some(Block::Heading { .. })) {
+            return 0;
+        }
+        let end = self.section_end(block_idx);
+        if block_idx + 1 == end {
+            return 0;
+        }
+        let from = self.blocks[block_idx + 1].range().start;
+        let to = self.blocks[end - 1].range().end;
+        let text = self.source[from..to.max(from)].trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            0
+        } else {
+            text.matches('\n').count() + 1
+        }
+    }
+
+    /// The innermost foldable top-level heading whose section holds block
+    /// `block_idx`.
+    pub fn enclosing_heading(&self, block_idx: usize) -> Option<usize> {
+        (0..block_idx.min(self.blocks.len())).rev().find(|&i| {
+            matches!(self.blocks[i], Block::Heading { .. }) && self.section_end(i) > block_idx
+        })
+    }
+
+    /// The [`FoldKey`] of the top-level heading at `block_idx`.
+    pub fn fold_key(&self, block_idx: usize) -> Option<FoldKey> {
+        let Some(Block::Heading { level, range, .. }) = self.blocks.get(block_idx) else {
+            return None;
+        };
+        let slug = &self
+            .headings
+            .iter()
+            .find(|h| h.range == *range && h.level == *level)?
+            .slug;
+        let occurrence = self.blocks[..block_idx]
+            .iter()
+            .filter(|b| match b {
+                Block::Heading {
+                    level: l, range: r, ..
+                } => {
+                    *l == *level
+                        && self
+                            .headings
+                            .iter()
+                            .any(|h| h.range == *r && h.level == *l && h.slug == *slug)
+                }
+                _ => false,
+            })
+            .count();
+        Some((*level, slug.clone(), occurrence))
+    }
+
     /// Merge `extra` into `links`, keeping them sorted by source position.
     /// Link indices shift; call before rendering. [`inlines`] finds a
     /// link by its range, so nothing else needs rebuilding.

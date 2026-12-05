@@ -498,3 +498,38 @@ fn sidebar_side_parses_left_and_right_and_rejects_others() {
     assert_eq!(c.sidebar.side, SidebarSide::Left);
     assert!(err_str("[sidebar]\nside = \"top\"\n").contains("unknown variant"));
 }
+
+#[test]
+fn render_fold_parses_off_and_levels() {
+    use ramble::config::FoldLevel;
+    assert_eq!(Config::default().render.fold, FoldLevel::Off);
+    let c = load_str("[render]\nfold = \"off\"\n").unwrap();
+    assert_eq!(c.render.fold, FoldLevel::Off);
+    for n in 1..=6u8 {
+        let c = load_str(&format!("[render]\nfold = {n}\n")).unwrap();
+        assert_eq!(c.render.fold, FoldLevel::Level(n));
+    }
+}
+
+#[test]
+fn render_fold_rejects_bad_values() {
+    for v in ["0", "7", "-1", "true", "\"yes\"", "\"2\"", "1.5"] {
+        let e = err_str(&format!("[render]\nfold = {v}\n"));
+        assert!(e.contains("line 2") || e.contains("fold"), "{v}: {e}");
+    }
+    let e = err_str("[render]\nfold = 7\n");
+    assert!(e.contains("line 2") && e.contains("1 to 6"), "{e}");
+}
+
+#[test]
+fn render_fold_front_matter_defaults_true() {
+    assert!(Config::default().render.fold_front_matter);
+    assert!(load_str("").unwrap().render.fold_front_matter);
+    assert!(
+        !load_str("[render]\nfold_front_matter = false\n")
+            .unwrap()
+            .render
+            .fold_front_matter
+    );
+    assert!(load_str("[render]\nfold_front_matter = 1\n").is_err());
+}

@@ -74,6 +74,43 @@ pub struct RenderConfig {
     /// A scrollbar on a long list's right edge for a second after it
     /// scrolls.
     pub scrollbars: bool,
+    /// Headings at this level or deeper start folded on page open.
+    pub fold: FoldLevel,
+    /// Whether front matter starts folded on page open.
+    pub fold_front_matter: bool,
+}
+
+/// `render.fold`: `"off"`, or a level `1..=6`: headings of that level and
+/// deeper start folded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FoldLevel {
+    #[default]
+    Off,
+    Level(u8),
+}
+
+/// `render.fold` as written: `"off"` or a number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawFoldLevel {
+    Level(i64),
+    Name(String),
+}
+
+impl TryFrom<RawFoldLevel> for FoldLevel {
+    type Error = String;
+    fn try_from(w: RawFoldLevel) -> Result<FoldLevel, String> {
+        match w {
+            RawFoldLevel::Level(n @ 1..=6) => Ok(FoldLevel::Level(n as u8)),
+            RawFoldLevel::Level(n) => Err(format!(
+                "render.fold: expected \"off\" or a level 1 to 6, got {n}"
+            )),
+            RawFoldLevel::Name(s) if s == "off" => Ok(FoldLevel::Off),
+            RawFoldLevel::Name(s) => Err(format!(
+                "render.fold: expected \"off\" or a level 1 to 6, got \"{s}\""
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -318,6 +355,8 @@ impl Default for Config {
                 max_width: 100,
                 math: true,
                 scrollbars: true,
+                fold: FoldLevel::Off,
+                fold_front_matter: true,
             },
             theme: ThemeConfig::default(),
             sidebar: SidebarConfig {
@@ -397,6 +436,8 @@ struct RawRender {
     theme: Option<toml::Spanned<String>>,
     math: Option<bool>,
     scrollbars: Option<bool>,
+    fold: Option<toml::Spanned<RawFoldLevel>>,
+    fold_front_matter: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -553,6 +594,11 @@ impl Config {
             }
             set(&mut c.render.math, r.math);
             set(&mut c.render.scrollbars, r.scrollbars);
+            set(&mut c.render.fold_front_matter, r.fold_front_matter);
+            if let Some(f) = r.fold {
+                let at = f.span().start;
+                c.render.fold = f.into_inner().try_into().map_err(|e| (Some(at), e))?;
+            }
         }
         if let Some(t) = raw.theme {
             c.theme.fill = t.fill;

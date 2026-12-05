@@ -21,6 +21,13 @@
 # help, pickers), shown for a second after the list scrolls.
 # scrollbars = true
 
+# Headings of this level and deeper start folded when a page opens: "off",
+# or 1 to 6 (fold = 2 keeps `#` open and folds `##` and below).
+# fold = "off"
+
+# Whether front matter starts folded when a page opens.
+# fold_front_matter = true
+
 
 # ── Theme ───────────────────────────────────────────────────────────────────
 
