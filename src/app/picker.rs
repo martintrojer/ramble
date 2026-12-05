@@ -647,6 +647,7 @@ impl App {
         let Some(i) = self.first_link_to(target) else {
             return false;
         };
+        self.unfold_to_link(i);
         let Some(page) = &self.page else { return false };
         let Some(seg) = page
             .rendered
@@ -681,8 +682,21 @@ impl App {
         })
     }
 
+    /// Unfold whatever hides link `i`.
+    fn unfold_to_link(&mut self, i: usize) {
+        let start = self
+            .page
+            .as_ref()
+            .and_then(|p| p.doc.links.get(i))
+            .map(|l| l.text_range.start);
+        if let Some(b) = start {
+            self.unfold_to_byte(b);
+        }
+    }
+
     /// Move the cursor onto link `i` and follow it like `gd`.
     fn follow_link_index(&mut self, i: usize) {
+        self.unfold_to_link(i);
         let Some(page) = &self.page else { return };
         let Some(seg) = page
             .rendered
@@ -720,6 +734,7 @@ impl App {
     /// past the end), scrolled to the top of the view: `--line`, the
     /// pickers and `:e`.
     pub fn goto_source_line(&mut self, line: usize) {
+        self.unfold_to_line(line);
         let Some(p) = &self.page else { return };
         let row = p.rendered.source_lines.iter().position(|&l| l >= line);
         self.jump_to_row(row.unwrap_or(usize::MAX));

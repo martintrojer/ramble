@@ -85,14 +85,17 @@ impl App {
                 self.set_status(format!("Opened {url}"));
             }
             Target::Anchor(anchor) => {
-                let Some(row) = self.heading_row(&anchor) else {
+                let Some(hi) = self.heading_index(&anchor) else {
                     self.set_status(format!("No heading #{anchor}"));
                     return;
                 };
+                // Snapshot before unfolding: C-o restores the folds.
                 if let Some(e) = self.entry() {
                     self.history.push(e);
                 }
-                self.jump_to_row(row);
+                if let Some(row) = self.unfolded_heading_row(hi) {
+                    self.jump_to_row(row);
+                }
             }
             Target::File { path, anchor } => {
                 let as_written = dest.split('#').next().unwrap_or("").to_string();
@@ -129,8 +132,12 @@ impl App {
             self.history.push(e);
         }
         if let Some(anchor) = anchor {
-            match self.heading_row(&anchor) {
-                Some(row) => self.jump_to_row(row),
+            match self.heading_index(&anchor) {
+                Some(hi) => {
+                    if let Some(row) = self.unfolded_heading_row(hi) {
+                        self.jump_to_row(row);
+                    }
+                }
                 None => self.set_status(format!("No heading #{anchor}")),
             }
         }
@@ -161,14 +168,24 @@ impl App {
         }
     }
 
-    /// Rendered row of the heading with `slug` on the current page.
-    pub(super) fn heading_row(&self, slug: &str) -> Option<usize> {
+    /// Index into `doc.headings` of the heading with `slug`.
+    pub(super) fn heading_index(&self, slug: &str) -> Option<usize> {
         let p = self.page.as_ref()?;
-        let h = p.doc.headings.iter().find(|h| h.slug == slug).or_else(|| {
-            let lower = slug.to_lowercase();
-            p.doc.headings.iter().find(|h| h.slug == lower)
-        })?;
-        p.rendered.srcmap.row_for(h.range.start)
+        let find = |s: &str| p.doc.headings.iter().position(|h| h.slug == s);
+        find(slug).or_else(|| find(&slug.to_lowercase()))
+    }
+
+    /// Rendered row of heading `hi`, after unfolding whatever hides it.
+    pub(super) fn unfolded_heading_row(&mut self, hi: usize) -> Option<usize> {
+        let start = self.page.as_ref()?.doc.headings.get(hi)?.range.start;
+        self.unfold_to_byte(start);
+        self.page
+            .as_ref()?
+            .rendered
+            .heading_rows
+            .get(hi)
+            .copied()
+            .flatten()
     }
 
     /// Cursor to `row`, column 0, scrolled to the top of the view.

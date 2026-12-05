@@ -28,7 +28,22 @@ ramble --init-config         # write ~/.config/ramble/config.toml
   stacked fraction. `[render] math = false` shows the source.
 - A scrollbar shows on a long list's right edge for a second after it
   scrolls; `[render] scrollbars = false` turns it off.
-- Front matter folds to `▸ front matter · 5 keys`; `za` or `Enter` expands it.
+- Front matter folds to `▸ front matter · 5 keys`; foldable top-level headings
+  fold too, like Neovim: a folded heading reads `▸ Title · 12 lines`. `za zA`
+  toggle, `zc zC` close, `zo zO` open (`zA`/`zC`/`zO` recurse into nested
+  headings), `zm zr` step heading fold level more / less (leaving front matter
+  untouched), `zM zR` close / open all folds including front matter. `Enter`
+  toggles on the front matter marker or on a foldable heading when the cursor
+  is not on a link. Raw view (`gR`) ignores folds.
+- `[render] fold = N` (1–6, default `"off"`) starts every foldable top-level
+  heading of level `N` and deeper folded: `fold = 2` keeps `#` open. `fold = N`
+  is Neovim's `foldlevel = N - 1`. `[render] fold_front_matter = false` starts
+  the front matter expanded.
+- Jumps never land on hidden text: outline, links to `#anchor` (`C-o` brings
+  back the folds you left), `/` search with `n` / `N`, marks, `--line`,
+  `--follow`, `]r` and the review picker unfold what hides the target.
+  `]]` / `[[` and `]l` / `[l` skip what is folded away, and `yy` on a folded
+  heading copies the whole section.
 - `gR` toggles the highlighted raw source; every motion still works.
 - Live reload keeps your place. `R` (or `:e`) re-reads the page and the tree.
 

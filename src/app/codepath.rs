@@ -143,6 +143,8 @@ impl App {
         if p.path.as_deref() != link.resolved.as_deref() {
             return; // Did not open (binary, unreadable).
         }
+        self.unfold_to_line(line);
+        let Some(p) = self.page.as_ref() else { return };
         let lines = &p.rendered.source_lines;
         match lines.iter().position(|&l| l >= line) {
             Some(row) => self.jump_to_row(row),

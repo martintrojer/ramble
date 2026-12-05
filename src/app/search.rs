@@ -7,6 +7,9 @@ use super::page::drawn_graphemes;
 use super::{App, Mode};
 use crate::render::{ScreenSpan, SrcMap};
 
+/// A hit and its screen position.
+type Placed = (Range<usize>, (usize, usize));
+
 /// Search state of the current page.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Search {
@@ -23,6 +26,10 @@ pub(super) struct Search {
     /// Pattern, whole-word flag and direction before the prompt opened
     /// (restored by Esc).
     saved: Option<(String, bool, bool)>,
+    /// Last hit landed on by `search_next`, with the cursor `(row, col)` it
+    /// landed on: keeps source-hit identity across consecutive `n`/`N` when
+    /// multiple hits share a screen cell (e.g. combining marks).
+    last_hit: Option<(Range<usize>, (usize, usize))>,
 }
 
 fn is_word(c: char) -> bool {
@@ -168,12 +175,22 @@ impl App {
 
     /// Recompute hits from the pattern and the current source.
     pub(super) fn refresh_search(&mut self) {
+        self.search.last_hit = None;
         self.search.hits = match &self.page {
             Some(p) => {
                 let map = &p.rendered.srcmap;
+                let folded: Vec<Range<usize>> = p
+                    .folds
+                    .headings
+                    .iter()
+                    .filter_map(|&i| p.doc.section_body_range(i))
+                    .collect();
                 find_all(&p.doc.source, &self.search.pattern, self.search.whole_word)
                     .into_iter()
-                    .filter(|h| !map.spans_for(h.clone()).is_empty())
+                    .filter(|h| {
+                        !map.spans_for(h.clone()).is_empty()
+                            || folded.iter().any(|r| r.start <= h.start && h.end <= r.end)
+                    })
                     .collect()
             }
             None => Vec::new(),
@@ -312,53 +329,108 @@ impl App {
         !self.search.pattern.is_empty()
     }
 
-    pub(super) fn search_next(&mut self, same: bool, count: usize) {
+    /// Screen position of hit `h` for ordering: its first drawn cell, or
+    /// (hidden in a folded heading) after the last row belonging to that
+    /// folded heading block. `None` for undrawn syntax outside any fold.
+    fn hit_pos(&self, h: &Range<usize>) -> Option<(usize, usize)> {
+        let p = self.page.as_ref()?;
+        if let Some(s) = hit_spans(&p.rendered.srcmap, &p.doc.source, h).first() {
+            return Some((s.row, s.col_start));
+        }
+        let fold = p.folds.headings.iter().find(|&&i| {
+            p.doc
+                .section_body_range(i)
+                .is_some_and(|r| r.contains(&h.start))
+        })?;
+        let row = p
+            .rendered
+            .row_blocks
+            .iter()
+            .rposition(|b| *b == Some(*fold))?;
+        Some((row, usize::MAX))
+    }
+
+    /// `n` / `N`, `count` times, over the hits in source order. A hit in a
+    /// folded heading unfolds it; one that turns out to be undrawn syntax
+    /// is skipped. True when the cursor landed on a hit.
+    pub(super) fn search_next(&mut self, same: bool, count: usize) -> bool {
         if !self.can_search_next() {
             self.set_status("No previous search");
-            return;
+            return false;
         }
         if self.search.hits.is_empty() {
             self.set_status(format!("Pattern not found: {}", self.search.pattern));
-            return;
+            return false;
         }
         let forward = self.search.forward == same;
-        let Some(p) = &self.page else { return };
-        let (map, src) = (&p.rendered.srcmap, p.doc.source.as_str());
-        // Compare screen positions, not source bytes: a blank or rule row
-        // has no byte under it but still sits between the hits above and
-        // below it (vim searches onward from the cursor position).
-        let mut starts: Vec<(usize, usize)> = self
-            .search
-            .hits
-            .iter()
-            .filter_map(|h| {
-                hit_spans(map, src, &(h.start..h.start + 1))
-                    .first()
-                    .copied()
-            })
-            .map(|s| (s.row, s.col_start))
-            .collect();
-        starts.sort_unstable();
-        starts.dedup();
-        let (Some(&first), Some(&last)) = (starts.first(), starts.last()) else {
-            return;
-        };
-        let mut cur = (self.cursor.row, self.cursor.col);
         let mut wrapped = false;
+        let mut landed = false;
         for _ in 0..count.max(1) {
-            let next = if forward {
-                starts.iter().find(|&&h| h > cur)
-            } else {
-                starts.iter().rev().find(|&&h| h < cur)
-            };
-            cur = *next.unwrap_or_else(|| {
-                wrapped = true;
-                if forward { &first } else { &last }
-            });
+            // Compare screen positions, not source bytes: a blank or rule
+            // row has no byte under it but still sits between the hits
+            // above and below it (vim searches onward from the cursor).
+            // When the cursor is still on the last landed hit's cell,
+            // advance by its source byte so multiple hits sharing a cell
+            // (e.g. combining marks) keep distinct stops.
+            let cur = (self.cursor.row, self.cursor.col);
+            let mut after: Option<usize> = self
+                .search
+                .last_hit
+                .as_ref()
+                .filter(|(_, pos)| *pos == cur)
+                .map(|(r, _)| r.start);
+            let mut found = None;
+            for _ in 0..=self.search.hits.len() {
+                let mut hits: Vec<Placed> = self
+                    .search
+                    .hits
+                    .iter()
+                    .filter_map(|h| Some((h.clone(), self.hit_pos(h)?)))
+                    .collect();
+                hits.sort_by_key(|(h, _)| h.start);
+                let ahead = |(h, pos): &&Placed| match after {
+                    Some(b) if forward => h.start > b,
+                    Some(b) => h.start < b,
+                    None if forward => *pos > cur,
+                    None => *pos < cur,
+                };
+                let next = if forward {
+                    hits.iter().find(ahead)
+                } else {
+                    hits.iter().rev().find(ahead)
+                };
+                let (h, wrap) = match next {
+                    Some((h, _)) => (h.clone(), false),
+                    None => match if forward { hits.first() } else { hits.last() } {
+                        Some((h, _)) => (h.clone(), true),
+                        None => break,
+                    },
+                };
+                wrapped |= wrap;
+                let hidden = self.unfold_to_byte(h.start);
+                let drawn = self.page.as_ref().and_then(|p| {
+                    hit_spans(&p.rendered.srcmap, &p.doc.source, &h)
+                        .into_iter()
+                        .next()
+                });
+                if let Some(s) = drawn {
+                    found = Some((h, s.row, s.col_start));
+                    break;
+                }
+                if !hidden && self.hit_pos(&h).is_some() {
+                    break; // drawn nowhere and not folded: cannot land
+                }
+                after = Some(h.start);
+            }
+            let Some((h, row, col)) = found else { break };
+            self.cursor.row = row;
+            self.set_col(col);
+            self.search.last_hit = Some((h, (self.cursor.row, self.cursor.col)));
+            landed = true;
         }
-        self.cursor.row = cur.0;
-        self.set_col(cur.1);
-        if wrapped {
+        if !landed {
+            self.set_status(format!("Pattern not found: {}", self.search.pattern));
+        } else if wrapped {
             self.set_status(if forward {
                 "search hit BOTTOM, continuing at TOP"
             } else {
@@ -367,6 +439,7 @@ impl App {
         } else {
             self.status.clear();
         }
+        landed
     }
 }
 

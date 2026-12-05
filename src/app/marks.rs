@@ -40,6 +40,7 @@ impl App {
             self.set_status(format!("Mark not set: {c}"));
             return false;
         };
+        self.unfold_to_byte(byte);
         let Some(row) = self
             .page
             .as_ref()

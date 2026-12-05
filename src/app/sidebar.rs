@@ -214,8 +214,10 @@ pub struct TreeItem {
 pub struct OutlineItem {
     pub level: u8,
     pub text: String,
-    /// Rendered row of the heading.
-    pub row: usize,
+    /// Index into `doc.headings`.
+    pub heading_idx: usize,
+    /// Rendered row of the heading; `None` while a fold hides it.
+    pub row: Option<usize>,
     /// The heading containing the cursor (drawn with `◂`).
     pub current: bool,
 }
@@ -1085,27 +1087,21 @@ impl App {
         let Some(p) = &self.page else {
             return Vec::new();
         };
-        let rows: Vec<Option<usize>> = p
-            .doc
-            .headings
-            .iter()
-            .map(|h| p.rendered.srcmap.row_for(h.range.start))
-            .collect();
+        let rows = &p.rendered.heading_rows;
         let current = rows
             .iter()
             .rposition(|r| r.is_some_and(|r| r <= self.cursor.row));
         p.doc
             .headings
             .iter()
-            .zip(&rows)
+            .zip(rows)
             .enumerate()
-            .filter_map(|(i, (h, row))| {
-                Some(OutlineItem {
-                    level: h.level,
-                    text: h.text.clone(),
-                    row: (*row)?,
-                    current: current == Some(i),
-                })
+            .map(|(i, (h, row))| OutlineItem {
+                level: h.level,
+                text: h.text.clone(),
+                heading_idx: i,
+                row: *row,
+                current: current == Some(i),
             })
             .filter(|o| matches(&o.text, self.sidebar.outline_filter.as_deref()))
             .collect()
@@ -1617,12 +1613,29 @@ impl App {
                 }
             }
             Focus::Outline => {
-                if let Some(o) = self.outline().get(self.sidebar.outline_sel) {
-                    let row = o.row;
+                if let Some(hi) = self
+                    .outline()
+                    .get(self.sidebar.outline_sel)
+                    .map(|o| o.heading_idx)
+                {
                     // Close a peek first, so a beside peek's re-layout
                     // doesn't move the row jumped to.
                     self.sidebar_peek_close();
-                    self.jump_to_row(row);
+                    let start = self
+                        .page
+                        .as_ref()
+                        .and_then(|p| p.doc.headings.get(hi))
+                        .map(|h| h.range.start);
+                    if let Some(b) = start {
+                        self.unfold_to_byte(b);
+                    }
+                    let row = self
+                        .page
+                        .as_ref()
+                        .and_then(|p| p.rendered.heading_rows.get(hi).copied().flatten());
+                    if let Some(row) = row {
+                        self.jump_to_row(row);
+                    }
                     self.set_focus(Focus::Content);
                 }
             }

@@ -416,7 +416,9 @@ impl App {
             A::Back => self.back(),
             A::Forward => self.forward(),
             A::SearchStart(fwd) => self.search_start(fwd),
-            A::SearchNext(same, c) => self.search_next(same, n(c)),
+            A::SearchNext(same, c) => {
+                self.search_next(same, n(c));
+            }
             A::SearchWord(fwd) => self.search_word(fwd),
             A::SearchClear => self.search_clear(),
             A::SearchInput(c) => self.search_edit(Some(c)),

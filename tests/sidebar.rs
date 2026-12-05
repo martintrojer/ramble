@@ -1071,7 +1071,7 @@ fn outline_marker_follows_cursor_and_enter_jumps() {
     assert_eq!(app.focus(), Focus::Outline);
     keys(&mut app, "j");
     app.handle_key(key(KeyCode::Enter));
-    let two = app.outline()[1].row;
+    let two = app.outline()[1].row.unwrap();
     assert_eq!(app.cursor().row, two);
     assert_eq!(app.focus(), Focus::Content);
     assert_eq!(current(&app).as_deref(), Some("A two"));

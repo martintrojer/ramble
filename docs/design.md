@@ -99,10 +99,28 @@ Enumerations accept only their documented values; there are no aliases.
   The first row is a dim `▸ front matter · N keys`; `za` or `Enter` on it
   expands to one row per top-level key in source order: keys padded (max 20
   columns), scalars as written, lists joined with `, `, maps as `{…}`, values
-  clipped with `…`. Fold state is per page, kept across reloads. Parsing
+  clipped with `…`. Parsing
   (in mdroots) is best effort: a real parser, then a line scan; if nothing
   is found the marker says `unparsed` and expands to the raw lines. Raw view
   shows the source; print mode omits it.
+- **Folds** unify front matter and top-level headings (`#`–`######`; not
+  those inside quotes or lists). A heading owns the blocks up to the next
+  heading of the same or a shallower level; an empty section is not
+  foldable. A folded heading draws `▸ ` and a dim ` · N lines` (the `#` and
+  `##` rules stay). Keys: `za zA zc zC zo zO zm zr zM zR`, and `Enter` on the
+  front matter marker or on a heading with no link under the cursor. The
+  per-page state (`FoldState`) is not persisted; it starts from `[render]
+  fold` (`off` or `1..=6`; `fold = N` folds levels `>= N`, which is Neovim's
+  `foldlevel = N - 1`) and `[render] fold_front_matter`. It is kept across
+  reloads best effort by (level, slug, occurrence) and stored in jump history.
+  Hidden heading bodies have no `SrcMap` entries, so hidden links are not
+  targets (the folded front-matter marker still maps the whole front-matter
+  block). The cursor of a hidden row moves to the outermost folded heading.
+  Every jump (outline, anchors, `n`/`N`, marks, `--line`, `--follow`, `]r`,
+  review picker) unfolds what hides the target first; same-page anchor jumps
+  snapshot history before that unfold. Search keeps hits in folded bodies and skips those
+  that turn out to be undrawn syntax. Linewise yanks over a folded heading
+  copy its section. Raw view and print mode ignore folds.
 - **Raw view** (`gR`, `:Raw`): the source, one line per row, soft-wrapped by
   grapheme, highlighted as Markdown. Per page; kept across history, resize
   and reload; a followed link opens rendered. Everything works unchanged;

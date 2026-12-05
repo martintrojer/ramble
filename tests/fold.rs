@@ -442,3 +442,484 @@ fn zR_without_front_matter_is_noop_and_keeps_cursor_on_underline() {
         "zR with nothing folded must not move cursor"
     );
 }
+
+// ---- Navigation, search, outline, visual, review and follow ----
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use ramble::app::{Clipboard, FOLLOW_GRACE, Focus};
+use ramble::config::SidebarMode;
+
+#[derive(Clone, Default)]
+struct Clip(Rc<RefCell<Vec<String>>>);
+
+impl Clipboard for Clip {
+    fn copy(&mut self, text: &str) -> anyhow::Result<()> {
+        self.0.borrow_mut().push(text.to_string());
+        Ok(())
+    }
+}
+
+fn fold2(c: &mut Config) {
+    c.render.fold = FoldLevel::Level(2);
+}
+
+/// `a.md` is `src`; `others` are written next to it.
+fn app_files(
+    src: &str,
+    others: &[(&str, &str)],
+    edit: impl FnOnce(&mut Config),
+) -> (TempDir, App, Clip) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.md");
+    std::fs::write(&path, src).unwrap();
+    for (n, b) in others {
+        std::fs::write(dir.path().join(n), b).unwrap();
+    }
+    let clip = Clip::default();
+    let app = App::new(opts(dir.path(), &path, edit), (40, 40))
+        .unwrap()
+        .with_clipboard(clip.clone());
+    (dir, app, clip)
+}
+
+fn esc(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+}
+
+fn search(app: &mut App, pat: &str) {
+    keys(app, "/");
+    keys(app, pat);
+    enter(app);
+}
+
+#[test]
+fn heading_motions_skip_hidden_headings_and_land_on_empty_ones() {
+    let (_d, mut app) = app_with(SRC, fold2);
+    // A, B (folded, hides C), D (folded, hides F), E.
+    keys(&mut app, "gg]]");
+    assert_eq!(app.cursor().row, find(&app, "▸ B"));
+    keys(&mut app, "]]");
+    assert_eq!(app.cursor().row, find(&app, "▸ D"));
+    keys(&mut app, "]]");
+    assert_eq!(app.cursor().row, find(&app, "E"), "C and F are hidden");
+    keys(&mut app, "[[");
+    assert_eq!(app.cursor().row, find(&app, "▸ D"));
+    // Open D: F is an empty visible heading and is a stop.
+    keys(&mut app, "zo");
+    keys(&mut app, "]]");
+    assert_eq!(app.cursor().row, find(&app, "F"));
+    keys(&mut app, "]]");
+    assert_eq!(app.cursor().row, find(&app, "E"));
+    keys(&mut app, "[[");
+    assert_eq!(app.cursor().row, find(&app, "F"));
+}
+
+#[test]
+fn link_motions_and_hints_ignore_hidden_links() {
+    let src = "# A\n\n[v](v.md)\n\n## B\n\n[h](h.md)\n";
+    let (_d, mut app, _) = app_files(src, &[], fold2);
+    keys(&mut app, "gg]l");
+    let v = app.cursor().row;
+    assert_eq!(v, find(&app, "v"));
+    keys(&mut app, "]l");
+    assert_eq!(app.cursor().row, v, "h is hidden");
+    assert_eq!(app.status(), "No more links");
+    keys(&mut app, "[l");
+    assert_eq!(app.cursor().row, v);
+    keys(&mut app, "s");
+    assert_eq!(app.hints().len(), 1);
+    esc(&mut app);
+}
+
+#[test]
+fn outline_jump_unfolds_a_hidden_heading() {
+    let (_d, mut app, _) = app_files(SRC, &[], |c| {
+        fold2(c);
+        c.sidebar.default = SidebarMode::Outline;
+        c.sidebar.show = SidebarShow::Always;
+        c.sidebar.auto_hide_below = 0;
+    });
+    let items = app.outline();
+    let c = items.iter().position(|o| o.text == "C").unwrap();
+    assert_eq!(items.len(), 6, "hidden headings stay in the outline");
+    assert_eq!(items[c].row, None);
+    assert!(items[c].heading_idx > 0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    keys(&mut app, "h");
+    assert_eq!(app.focus(), Focus::Outline);
+    for _ in 0..items.len() {
+        if app.outline_selected() == Some(c) {
+            break;
+        }
+        keys(&mut app, "j");
+    }
+    assert_eq!(app.outline_selected(), Some(c));
+    enter(&mut app);
+    assert_eq!(app.focus(), Focus::Content);
+    assert!(!folded(&app, "B") && folded(&app, "C"));
+    assert_eq!(app.cursor().row, find(&app, "▸ C"));
+    assert_eq!(app.outline()[c].row, Some(app.cursor().row));
+}
+
+#[test]
+fn same_page_anchor_unfolds_and_ctrl_o_restores_the_folds() {
+    let src = "# A\n\n[go](#c)\n\n## B\n\nb\n\n### C\n\nc body\n";
+    let (_d, mut app, _) = app_files(src, &[], fold2);
+    assert!(folded(&app, "B"));
+    goto(&mut app, "go");
+    let here = app.cursor().row;
+    enter(&mut app);
+    assert!(!folded(&app, "B"), "{:?}", text(&app));
+    assert_eq!(app.cursor().row, find(&app, "▸ C"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(folded(&app, "B"), "{:?}", text(&app));
+    assert!(!visible(&app, "▸ C"));
+    assert_eq!(app.cursor().row, here);
+}
+
+#[test]
+fn cross_file_anchor_unfolds_with_fold_level() {
+    let other = "# O\n\n## P\n\np\n\n### Sec\n\ns body\n";
+    let (_d, mut app, _) = app_files("# A\n\n[o](o.md#sec)\n", &[("o.md", other)], fold2);
+    goto(&mut app, "o");
+    enter(&mut app);
+    assert!(!folded(&app, "P"), "{:?}", text(&app));
+    assert!(folded(&app, "Sec"), "the heading itself stays folded");
+    assert_eq!(app.cursor().row, find(&app, "▸ Sec"));
+}
+
+#[test]
+fn search_unfolds_hidden_hits_and_n_continues() {
+    let (_d, mut app, _) = app_files(SRC, &[], fold2);
+    assert!(!visible(&app, "d body"));
+    search(&mut app, "d body");
+    assert!(visible(&app, "d body") && !folded(&app, "D"));
+    assert_eq!(app.cursor().row, find(&app, "d body"));
+    keys(&mut app, "gg");
+    // `n` from the top lands on the same single hit again.
+    keys(&mut app, "n");
+    assert_eq!(app.cursor().row, find(&app, "d body"));
+    // Fold it away and come back with `N`.
+    goto(&mut app, "D");
+    keys(&mut app, "zc");
+    assert!(!visible(&app, "d body"));
+    keys(&mut app, "N");
+    assert_eq!(app.cursor().row, find(&app, "d body"));
+}
+
+#[test]
+fn search_skips_undrawn_syntax_in_a_folded_body() {
+    let src = "# Top\n\n## S\n\nsee [ab](ab.md)\n\n## T\n\nab last\n";
+    let (_d, mut app, _) = app_files(src, &[], fold2);
+    search(&mut app, "ab");
+    assert_eq!(app.cursor().row, find(&app, "see ab"));
+    keys(&mut app, "zc");
+    assert!(folded(&app, "S") && folded(&app, "T"));
+    goto(&mut app, "▸ T");
+    // Backwards from T the nearest hit is the link destination, which is
+    // never drawn: skipped for the link text.
+    keys(&mut app, "N");
+    assert!(!folded(&app, "S"));
+    let row = app.cursor().row;
+    assert_eq!(row, find(&app, "see ab"));
+    assert!(app.cursor().col >= 4, "on the link text");
+}
+
+#[test]
+fn a_search_with_only_undrawn_hits_does_not_land() {
+    let src = "# Top\n\n## S\n\nsee [x](dest.md)\n";
+    let (_d, mut app, _) = app_files(src, &[], fold2);
+    let before = app.cursor();
+    search(&mut app, "dest");
+    assert_eq!(app.cursor(), before);
+    assert!(app.status().contains("not found"), "{}", app.status());
+}
+
+#[test]
+fn mark_jump_unfolds_and_yanks_across_the_unfold() {
+    let (_d, mut app, clip) = app_files(SRC, &[], fold2);
+    goto(&mut app, "▸ B");
+    keys(&mut app, "zo");
+    goto(&mut app, "b body");
+    keys(&mut app, "ma");
+    keys(&mut app, "zc");
+    assert!(folded(&app, "B"));
+    keys(&mut app, "gg");
+    keys(&mut app, "'a");
+    assert!(!folded(&app, "B"));
+    assert_eq!(app.cursor().row, find(&app, "b body"));
+    // y'a from the folded heading yanks from it through the mark.
+    keys(&mut app, "zc");
+    assert!(folded(&app, "B"));
+    keys(&mut app, "y'a");
+    assert!(!folded(&app, "B"));
+    let got = clip.0.borrow().last().cloned().unwrap();
+    assert!(got.starts_with("## B"), "{got:?}");
+    assert!(got.contains("b body"), "{got:?}");
+    assert!(!got.contains("c body"), "{got:?}");
+}
+
+#[test]
+fn yn_yanks_from_the_start_across_the_unfold() {
+    let src = "# A\n\nintro\n\n## D\n\nd body\n\n# E\n";
+    let (_d, mut app, clip) = app_files(src, &[], fold2);
+    keys(&mut app, "gg");
+    search(&mut app, "d body");
+    goto(&mut app, "D");
+    keys(&mut app, "zc");
+    keys(&mut app, "gg");
+    keys(&mut app, "yn");
+    assert!(!folded(&app, "D"));
+    let got = clip.0.borrow().last().cloned().unwrap();
+    assert!(got.contains("intro") && got.contains("## D"), "{got:?}");
+    assert!(!got.contains("d body"), "{got:?}");
+    assert_eq!(app.cursor().row, 0, "cursor back at the start");
+}
+
+#[test]
+fn a_failed_search_motion_cancels_the_yank() {
+    let (_d, mut app, clip) = app_files("# A\n\n## B\n\nb\n", &[], fold2);
+    search(&mut app, "b");
+    keys(&mut app, "gg");
+    keys(&mut app, "/nope");
+    enter(&mut app);
+    keys(&mut app, "yn");
+    assert!(clip.0.borrow().is_empty(), "{:?}", clip.0.borrow());
+}
+
+#[test]
+fn yy_on_a_folded_heading_copies_its_whole_section() {
+    let (_d, mut app, clip) = app_files(SRC, &[], fold2);
+    goto(&mut app, "▸ B");
+    keys(&mut app, "yy");
+    let got = clip.0.borrow().last().cloned().unwrap();
+    assert!(got.starts_with("## B\n"), "{got:?}");
+    assert!(got.contains("b body") && got.contains("c body"), "{got:?}");
+    assert!(!got.contains("## D"), "{got:?}");
+    goto(&mut app, "▸ B");
+    keys(&mut app, "V");
+    keys(&mut app, "y");
+    let got2 = clip.0.borrow().last().cloned().unwrap();
+    assert_eq!(got, got2);
+}
+
+#[test]
+fn follow_event_and_goto_source_line_unfold() {
+    let (dir, mut app, _) = app_files(SRC, &[], fold2);
+    let path = dir.path().join("a.md");
+    // Line 11 is "c body".
+    let later = Instant::now() + FOLLOW_GRACE * 2;
+    app.follow_event(&path, 11, later);
+    assert!(visible(&app, "c body"), "{:?}", text(&app));
+    assert!(!folded(&app, "B"));
+    assert_eq!(app.cursor().row, find(&app, "c body"));
+    // Line 15 is "d body".
+    app.goto_source_line(15);
+    assert!(visible(&app, "d body") && !folded(&app, "D"));
+    assert_eq!(app.cursor().row, find(&app, "d body"));
+}
+
+#[test]
+fn review_markers_and_jumps_use_the_folded_heading_row() {
+    use debrief_review::{Comment, Review};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let cache = base.join("cache");
+    let path = root.join("doc.md");
+    // Lines: 1 Top, 3 S, 5 alpha, 7 beta, 9 T, 11 gamma.
+    std::fs::write(&path, "# Top\n\n## S\n\nalpha\n\nbeta\n\n## T\n\ngamma\n").unwrap();
+    let mut r = Review::open(&cache, &root).unwrap();
+    for l in [5u32, 7, 11] {
+        r.add(Comment::on_file("doc.md", l..=l, "x", "note"))
+            .unwrap();
+    }
+    let mut config = Config::default();
+    config.sidebar.show = SidebarShow::Never;
+    config.lsp.server = vec![];
+    fold2(&mut config);
+    let mut app = App::new(
+        StartOptions {
+            target: StartTarget::File(path),
+            tree_root: root,
+            config,
+            review_cache: Some(cache),
+            mdroots: ramble::app::MdrootsOptions::memory(),
+        },
+        (40, 40),
+    )
+    .unwrap();
+    let (s, t) = (find(&app, "▸ S"), find(&app, "▸ T"));
+    assert_eq!(
+        app.review_marked_rows(),
+        [s, t],
+        "heading rows, not the rule"
+    );
+    keys(&mut app, "gg]r");
+    assert!(!folded(&app, "S") && folded(&app, "T"));
+    assert_eq!(app.cursor().row, find(&app, "alpha"));
+    keys(&mut app, "]r");
+    assert_eq!(app.cursor().row, find(&app, "beta"));
+    keys(&mut app, "]r");
+    assert!(!folded(&app, "T"));
+    assert_eq!(app.cursor().row, find(&app, "gamma"));
+    keys(&mut app, "[r");
+    assert_eq!(app.cursor().row, find(&app, "beta"));
+}
+
+#[test]
+fn search_n_from_folded_underline_unfolds_body_hit() {
+    let src = "# Top\n\nneedle\n\n## S\n\nneedle\n\n## T\n\nneedle\n";
+    let (_d, mut app) = app_with(src, fold2);
+    // Move to folded ## S underline row, then search for needle and press n.
+    let s_row = find(&app, "▸ S");
+    keys(&mut app, &format!("{}G", s_row + 2)); // underline row
+    keys(&mut app, "/needle");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!folded(&app, "S"), "n from folded underline must unfold S");
+    assert!(folded(&app, "T"), "must not skip S to T");
+}
+
+#[test]
+fn search_syntax_overlap_hit_advances_with_n() {
+    let src = "# Top\n\n## S\n\n[hit](b.md)\n\n## T\n\n[hit](b.md)\n";
+    let (_d, mut app) = app_with(src, fold2);
+    keys(&mut app, "/[hit");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!folded(&app, "S"));
+    let first_row = app.cursor().row;
+    keys(&mut app, "n");
+    assert!(!folded(&app, "T"), "n must advance to second [hit");
+    assert_ne!(app.cursor().row, first_row);
+}
+
+#[test]
+fn search_count_preserves_source_hit_identity_on_combining_marks() {
+    let src = "A a\u{0301}\u{0301} b\u{0301}\n";
+    let (_d, mut app) = app(src);
+    keys(&mut app, "/\u{0301}");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let a_col = app.cursor().col;
+    // Second hit is the second combining mark on `a` (same cell), not `b`.
+    keys(&mut app, "n");
+    assert_eq!(app.cursor().col, a_col, "2nd hit shares cell with 1st");
+    // Third hit moves to `b`.
+    keys(&mut app, "n");
+    assert!(app.cursor().col > a_col, "3rd hit advances to b");
+}
+
+#[test]
+fn review_jump_keeps_reflowed_lines_distinct_and_backward_from_underline_never_jumps_forward() {
+    use debrief_review::{Comment, Review};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let cache = base.join("cache");
+    let path = root.join("doc.md");
+    // Lines: 1 Top, 3 S, 5 alpha, 6 beta (reflowed onto same row as alpha).
+    std::fs::write(&path, "# Top\n\n## S\n\nalpha\nbeta\n").unwrap();
+    let mut r = Review::open(&cache, &root).unwrap();
+    for l in [5u32, 6] {
+        r.add(Comment::on_file("doc.md", l..=l, "x", "note"))
+            .unwrap();
+    }
+    let mut config = Config::default();
+    config.sidebar.show = SidebarShow::Never;
+    config.lsp.server = vec![];
+    fold2(&mut config);
+    let mut app = App::new(
+        StartOptions {
+            target: StartTarget::File(path),
+            tree_root: root,
+            config,
+            review_cache: Some(cache),
+            mdroots: ramble::app::MdrootsOptions::memory(),
+        },
+        (40, 40),
+    )
+    .unwrap();
+    // From folded S's underline, [r must not jump forward into S's body.
+    let s = find(&app, "▸ S");
+    keys(&mut app, &format!("{}G", s + 2));
+    keys(&mut app, "[r");
+    assert!(folded(&app, "S"), "[r from underline must not jump forward");
+    // ]r unfolds S and visits line 5 (alpha), then ]r again visits line 6 (beta).
+    keys(&mut app, "]r");
+    assert!(!folded(&app, "S"));
+    let col_alpha = app.cursor().col;
+    keys(&mut app, "]r");
+    assert!(
+        app.cursor().col > col_alpha,
+        "second ]r must advance to reflowed beta on line 6"
+    );
+}
+
+#[test]
+fn yy_on_folded_underline_and_empty_title_yanks_whole_section() {
+    let (_d, mut a1, clip1) = app_files("## S\n\nbody line\n\n## T\n\nother\n", &[], |_| {});
+    keys(&mut a1, "zcj"); // underline of folded ## S
+    keys(&mut a1, "yy");
+    assert_eq!(
+        clip1.0.borrow().last().map(String::as_str),
+        Some("## S\n\nbody line\n\n")
+    );
+
+    let (_d2, mut a2, clip2) = app_files("##\n\nbody line\n\n## T\n\nother\n", &[], |_| {});
+    keys(&mut a2, "zc");
+    keys(&mut a2, "yy");
+    assert_eq!(
+        clip2.0.borrow().last().map(String::as_str),
+        Some("##\n\nbody line\n\n")
+    );
+}
+
+#[test]
+fn review_picker_unfolds_folded_comment() {
+    use debrief_review::{Comment, Review};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let cache = base.join("cache");
+    let path = root.join("doc.md");
+    std::fs::write(&path, "# Top\n\n## S\n\nhidden line\n").unwrap();
+    let mut r = Review::open(&cache, &root).unwrap();
+    r.add(Comment::on_file("doc.md", 5..=5, "x", "check this"))
+        .unwrap();
+    let mut config = Config::default();
+    config.sidebar.show = SidebarShow::Never;
+    config.lsp.server = vec![];
+    fold2(&mut config);
+    let mut app = App::new(
+        StartOptions {
+            target: StartTarget::File(path),
+            tree_root: root,
+            config,
+            review_cache: Some(cache),
+            mdroots: ramble::app::MdrootsOptions::memory(),
+        },
+        (40, 40),
+    )
+    .unwrap();
+    assert!(folded(&app, "S"));
+    // Open review picker (`<leader>rl`) and press Enter on the comment.
+    keys(&mut app, " rl");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!folded(&app, "S"));
+    assert_eq!(app.cursor().row, find(&app, "hidden line"));
+}
+
+#[test]
+fn raw_goto_source_line_does_not_mutate_stored_folds() {
+    let (_d, mut app) = app_with(SRC, fold2);
+    let before = app.page().unwrap().folds.clone();
+    keys(&mut app, "gR");
+    app.goto_source_line(11); // "c body" inside folded B
+    assert_eq!(app.page().unwrap().folds, before);
+    assert_eq!(text(&app)[app.cursor().row], "c body");
+}

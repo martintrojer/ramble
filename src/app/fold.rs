@@ -268,6 +268,15 @@ impl App {
         }
         let anchor = self.cursor_anchor();
         let fold_byte = self.fold_cursor_byte();
+        let segless_block = if self.row_segments(self.cursor.row).is_empty() {
+            p.rendered
+                .row_blocks
+                .get(self.cursor.row)
+                .copied()
+                .flatten()
+        } else {
+            None
+        };
         let visual = self.visual_anchors();
         let rendered = self.render_page(&p.doc, false, &folds);
         if let Some(p) = &mut self.page {
@@ -276,7 +285,17 @@ impl App {
         }
         self.rebuild_rows();
         self.refresh_search();
-        self.fold_place(anchor, fold_byte);
+        if let Some(row) = segless_block.and_then(|b| {
+            self.page
+                .as_ref()
+                .and_then(|p| p.rendered.row_blocks.iter().position(|x| *x == Some(b)))
+        }) {
+            self.cursor.row = row;
+            self.want_col = 0;
+            self.set_col(0);
+        } else {
+            self.fold_place(anchor, fold_byte);
+        }
         self.restore_visual_anchors(visual);
         self.keep_visible();
     }
@@ -349,7 +368,7 @@ impl App {
     }
 }
 
-fn line_start_byte(src: &str, line: usize) -> usize {
+pub(super) fn line_start_byte(src: &str, line: usize) -> usize {
     match line {
         0 | 1 => 0,
         _ => src

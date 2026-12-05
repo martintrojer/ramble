@@ -103,13 +103,7 @@ impl App {
         let Some(p) = self.page.as_ref() else {
             return;
         };
-        let map = &p.rendered.srcmap;
-        let mut rows: Vec<usize> = p
-            .doc
-            .headings
-            .iter()
-            .filter_map(|h| map.row_for(h.range.start))
-            .collect();
+        let mut rows: Vec<usize> = p.rendered.heading_rows.iter().flatten().copied().collect();
         rows.sort();
         rows.dedup();
         let mut row = self.cursor.row;

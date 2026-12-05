@@ -349,6 +349,18 @@ impl App {
                 .filter(|&r| (s..=e).contains(&lines[r]))
                 .filter(sourced),
         );
+        // Lines inside a folded heading's body stand on that heading's
+        // first row (nested folded headings have no rows and add none).
+        let (b0, b1) = (line_start(s), line_start(e + 1));
+        for &h in &p.folds.headings {
+            let hit = p
+                .doc
+                .section_body_range(h)
+                .is_some_and(|r| r.start < b1 && b0 < r.end);
+            if hit && let Some(r) = p.rendered.row_blocks.iter().position(|b| *b == Some(h)) {
+                rows.push(r);
+            }
+        }
         if rows.is_empty() {
             rows.extend(
                 (0..lines.len())
@@ -420,16 +432,43 @@ impl App {
         rows
     }
 
-    /// Rows `]r` / `[r` stop on: the first row of each comment, in order.
+    /// Where `]r` / `[r` stop: sorted, deduplicated 1-based start source
+    /// lines of comments on the current page.
     fn review_targets(&self) -> Vec<usize> {
-        let mut rows: Vec<usize> = self
-            .review_rows()
+        let Some(m) = self.current_marks() else {
+            return Vec::new();
+        };
+        let mut out: Vec<usize> = m
+            .lines
             .iter()
-            .filter_map(|r| r.first().copied())
+            .filter(|&&l| !self.rows_for_lines(l).is_empty())
+            .map(|&l| l.0.min(l.1).max(1))
             .collect();
-        rows.sort_unstable();
-        rows.dedup();
-        rows
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// 1-based source line at the cursor: uses the drawn segment under
+    /// `(row, col)` so reflowed consecutive source lines remain distinct,
+    /// falling back to `source_lines[row]` on blank or rule rows.
+    fn cursor_source_line(&self) -> usize {
+        let Some(p) = &self.page else { return 1 };
+        if let Some(byte) = p
+            .rendered
+            .srcmap
+            .source_at(self.cursor.row, self.cursor.col)
+        {
+            return p.doc.source[..byte.min(p.doc.source.len())]
+                .matches('\n')
+                .count()
+                + 1;
+        }
+        p.rendered
+            .source_lines
+            .get(self.cursor.row)
+            .copied()
+            .unwrap_or(1)
     }
 
     /// `]r` / `[r` have a commented line to go to.
@@ -437,22 +476,53 @@ impl App {
         !self.review_targets().is_empty()
     }
 
-    /// `]r` (true) / `[r`: jump to the next / previous commented line.
+    /// `]r` (true) / `[r`: jump to the next / previous commented source line,
+    /// unfolding what hides it.
     pub(super) fn review_jump(&mut self, forward: bool) {
         if !self.can_review_jump() {
             return self.set_status(NO_REVIEW);
         }
         let targets = self.review_targets();
-        let row = self.cursor.row;
+        let here = self.cursor_source_line();
         let next = if forward {
-            targets.iter().find(|&&r| r > row)
+            targets.iter().copied().find(|&l| l > here)
         } else {
-            targets.iter().rev().find(|&&r| r < row)
+            targets.iter().copied().rev().find(|&l| l < here)
         };
         match next {
-            Some(&r) => self.goto_row(r),
+            Some(line) => {
+                self.unfold_to_line(line);
+                if let Some((row, col)) = self.review_target_pos(line) {
+                    self.goto_row(row);
+                    self.set_col(col);
+                } else {
+                    self.set_status(NO_MORE_REVIEW);
+                }
+            }
             None => self.set_status(NO_MORE_REVIEW),
         }
+    }
+
+    /// First drawn `(row, col)` of source `line`, falling back to the first
+    /// row of the comment starting on `line`.
+    fn review_target_pos(&self, line: usize) -> Option<(usize, usize)> {
+        let p = self.page.as_ref()?;
+        let start = super::fold::line_start_byte(&p.doc.source, line);
+        let end = p.doc.source[start..]
+            .find('\n')
+            .map_or(p.doc.source.len(), |i| start + i);
+        if let Some(s) = p
+            .rendered
+            .srcmap
+            .spans_for(start..end.max(start + 1))
+            .into_iter()
+            .next()
+        {
+            return Some((s.row, s.col_start));
+        }
+        let m = self.current_marks()?;
+        let l = m.lines.iter().find(|l| l.0.min(l.1).max(1) == line)?;
+        self.rows_for_lines(*l).first().map(|&r| (r, 0))
     }
 
     /// Enter in the review picker: open a working-copy comment's file (if
@@ -482,6 +552,7 @@ impl App {
                 return; // Not opened; open_path_at set the status.
             }
         }
+        self.unfold_to_line(lines.0.min(lines.1).max(1));
         if let Some(&row) = self.rows_for_lines(lines).first() {
             self.jump_to_row(row);
         }

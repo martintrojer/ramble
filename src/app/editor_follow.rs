@@ -88,6 +88,7 @@ impl App {
     /// Cursor to the first row of source `line`; scroll only when that row
     /// is off screen, then centre it.
     fn follow_land(&mut self, line: usize) {
+        self.unfold_to_line(line);
         let Some(p) = &self.page else { return };
         let row = p
             .rendered

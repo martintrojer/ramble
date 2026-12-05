@@ -538,11 +538,14 @@ impl App {
     /// the start of the range (as vim).
     pub(super) fn op_motion(&mut self, motion: Action) {
         self.mode = Mode::Normal;
-        let (start, want) = (self.cursor, self.want_col);
-        // A motion that fails (`'a` with mark a unset) cancels the
-        // operator, as in vim; its status message stays.
+        let (old, want) = (self.cursor, self.want_col);
+        let anchor = self.cursor_anchor();
+        // A motion that fails (`'a` with mark a unset, a search that
+        // finds nothing) cancels the operator, as in vim; its status
+        // message stays.
         let moved = match motion {
             Action::GotoMark(c) => self.goto_mark(c),
+            Action::SearchNext(same, c) => self.search_next(same, c.map_or(1, |c| c.max(1))),
             _ => {
                 self.apply(motion);
                 true
@@ -551,6 +554,9 @@ impl App {
         if !moved {
             return;
         }
+        // The motion may have unfolded and re-laid out the page: find the
+        // start on its source byte.
+        let start = self.reanchor(old, anchor).unwrap_or(old);
         let end = self.cursor;
         let (lo, hi) = ordered(start, end);
         let mut linewise = motion_kind(motion) == MotionKind::Linewise;
@@ -745,10 +751,29 @@ impl App {
 
     /// Linewise: the whole source lines rows `lo..=hi` were drawn from.
     fn lines_text(&self, lo: usize, hi: usize) -> String {
-        let (Some(p), Some((a, b))) = (&self.page, self.source_line_range(lo, hi, false)) else {
+        let Some(p) = &self.page else {
             return String::new();
         };
         let src = &p.doc.source;
+        let mut range = self.source_line_range(lo, hi, false);
+        // A folded heading row (including its underline or an empty title)
+        // stands for its heading line through its whole section body (as in vim).
+        for row in lo..=hi.min(self.last_row()) {
+            let folded = p.rendered.row_blocks.get(row).copied().flatten();
+            if let Some(h) = folded.filter(|h| p.folds.headings.contains(h))
+                && let Some(body) = p.doc.section_body_range(h)
+            {
+                let h_start = line_of(src, p.doc.blocks[h].range().start);
+                let h_end = line_of(src, body.end.saturating_sub(1));
+                range = Some(match range {
+                    Some((a, b)) => (a.min(h_start), b.max(h_end)),
+                    None => (h_start, h_end),
+                });
+            }
+        }
+        let Some((a, b)) = range else {
+            return String::new();
+        };
         let mut text = src[line_bytes(src, a, b)].to_string();
         if !text.ends_with('\n') {
             text.push('\n');

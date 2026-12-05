@@ -377,7 +377,7 @@ fn outline_click_selects_and_double_click_jumps() {
     t.click(at, 1000);
     t.click(at, 1100);
     assert_eq!(t.app.focus(), Focus::Content);
-    let second = t.app.outline()[1].row;
+    let second = t.app.outline()[1].row.unwrap();
     assert_eq!(t.app.cursor().row, second);
 }
 
@@ -865,7 +865,8 @@ fn clicks_in_a_scrolled_outline_hit_the_drawn_row() {
         .iter()
         .find(|o| o.text == "H25")
         .unwrap()
-        .row;
+        .row
+        .unwrap();
     assert_eq!(t.app.cursor().row, row);
 }
 
@@ -1010,7 +1011,7 @@ fn focusing_the_outline_on_a_deep_page_selects_and_shows_the_current_heading() {
     let row = t.app.cursor().row;
     t.app
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(t.app.cursor().row, t.app.outline()[cur].row);
+    assert_eq!(t.app.cursor().row, t.app.outline()[cur].row.unwrap());
     assert!(t.app.cursor().row <= row);
 }
 
@@ -1029,7 +1030,8 @@ fn focusing_the_outline_keeps_the_offset_when_the_current_heading_is_drawn() {
         .iter()
         .find(|o| o.text == "H12")
         .unwrap()
-        .row;
+        .row
+        .unwrap();
     t.keys(&format!("{}G", h12 + 2));
     t.draw();
     t.app
@@ -1133,5 +1135,5 @@ fn right_side_outline_click_selects_and_double_click_jumps() {
     assert_eq!(t.app.focus(), Focus::Outline);
     t.click(at, 100);
     assert_eq!(t.app.focus(), Focus::Content);
-    assert_eq!(t.app.cursor().row, t.app.outline()[1].row);
+    assert_eq!(t.app.cursor().row, t.app.outline()[1].row.unwrap());
 }
