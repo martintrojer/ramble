@@ -2,6 +2,14 @@
 
 All notable changes to ramble are documented here. Entries cover `v0.4.0` onward.
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- Heading folding (`#`–`######`) unified with front-matter folding using Neovim `z` bindings (`za`/`zA`, `zc`/`zC`, `zo`/`zO`, `zm`/`zr`, `zM`/`zR`, plus `Enter` on the front-matter marker or a foldable heading without a link) and shared `▸` fold glyph with hidden line count (`▸ Title · N lines`).
+- `[render] fold = "off" | 1..=6` (fold headings at level `>= N` on page open) and `[render] fold_front_matter = true | false` config options.
+- Auto-unfold on jumps (outline, same-page & cross-file `#anchor` links, `/search` with `n`/`N`, marks, `--line`, `--follow`, `]r`/`[r`, and the review picker), jump-history & live-reload fold carryover, and linewise yank (`yy`/`V`) of folded sections.
+- Nix flake (`flake.nix`) and CI check (#1).
+
 ## [0.4.9] - 2026-11-28
 
 ### Fixed
@@ -58,6 +66,7 @@ All notable changes to ramble are documented here. Entries cover `v0.4.0` onward
 ### Docs
 - Reorganised `config.default.toml` with section banners and prose examples.
 
+[0.5.0]: https://github.com/martintrojer/ramble/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/martintrojer/ramble/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/martintrojer/ramble/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/martintrojer/ramble/compare/v0.4.6...v0.4.7
