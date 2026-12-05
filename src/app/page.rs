@@ -56,13 +56,18 @@ impl App {
         // Before the layout, so the first render uses the right width.
         let first = self.sidebar_page_loading();
         self.sidebar_auto_reading();
-        let rendered = self.render_page(&doc, false, false);
+        let folds = render::FoldState::from_config(
+            &doc,
+            self.config.render.fold,
+            self.config.render.fold_front_matter,
+        );
+        let rendered = self.render_page(&doc, false, &folds);
         self.page = Some(Page {
             path,
             doc,
             rendered,
             raw: false,
-            fm_expanded: false,
+            folds,
         });
         self.placeholder = None;
         self.rebuild_rows();
@@ -86,21 +91,18 @@ impl App {
     }
 
     /// Lay out `doc` at the current width, as raw source or rendered
-    /// with its front matter folded or expanded.
-    pub(super) fn render_page(&self, doc: &Document, raw: bool, fm_expanded: bool) -> RenderedPage {
+    /// with `folds` applied.
+    pub(super) fn render_page(
+        &self,
+        doc: &Document,
+        raw: bool,
+        folds: &render::FoldState,
+    ) -> RenderedPage {
         let width = self.render_width();
         if raw {
             render::render_raw(doc, width, &self.theme)
         } else {
-            render::render_page(
-                doc,
-                width,
-                &self.theme,
-                &render::FoldState {
-                    fm_folded: !fm_expanded,
-                    ..Default::default()
-                },
-            )
+            render::render_page(doc, width, &self.theme, folds)
         }
     }
 
@@ -199,7 +201,7 @@ impl App {
         let visual = self.visual_anchors();
         self.size = (cols, rows);
         if let Some(p) = &self.page {
-            let rendered = self.render_page(&p.doc, p.raw, p.fm_expanded);
+            let rendered = self.render_page(&p.doc, p.raw, &p.folds);
             if let Some(p) = &mut self.page {
                 p.rendered = rendered;
             }

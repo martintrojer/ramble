@@ -131,8 +131,9 @@ pub struct Page {
     pub rendered: RenderedPage,
     /// Shown as raw markdown source (`gR`, `:Raw`).
     pub raw: bool,
-    /// Front matter expanded (`za`); folded on every newly opened page.
-    pub fm_expanded: bool,
+    /// What is folded (`za` and friends); the config default on every
+    /// newly opened page.
+    pub folds: crate::render::FoldState,
 }
 
 /// Input mode; selects the key table in [`App::keymap`]. Later units add

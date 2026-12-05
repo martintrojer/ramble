@@ -28,6 +28,10 @@ pub struct Entry {
     pub sidebar: Option<crate::config::SidebarMode>,
     /// The page was shown as raw source.
     pub raw: bool,
+    /// Front matter was folded.
+    pub fm_folded: bool,
+    /// The folded headings, by identity (they survive a re-parse).
+    pub folded_headings: Vec<crate::doc::FoldKey>,
 }
 
 /// Browser-style history. The current page is not stored; callers pass it

@@ -164,6 +164,8 @@ fn e(name: &str, row: usize) -> Entry {
         anchor: None,
         sidebar: None,
         raw: false,
+        fm_folded: false,
+        folded_headings: Vec::new(),
     }
 }
 
@@ -220,6 +222,8 @@ fn stdin_entries_keep_text() {
         anchor: None,
         sidebar: None,
         raw: false,
+        fm_folded: false,
+        folded_headings: Vec::new(),
     });
     let back = h.back(e("b", 0)).unwrap();
     assert_eq!(back.page, PageRef::Stdin(text));

@@ -27,6 +27,8 @@ impl App {
             anchor: self.cursor_anchor(),
             sidebar: Some(self.sidebar_mode()),
             raw: p.raw,
+            fm_folded: p.folds.fm_folded,
+            folded_headings: super::fold::fold_keys(&p.doc, &p.folds),
         })
     }
 
@@ -238,6 +240,8 @@ impl App {
         {
             self.set_sidebar_mode(m);
         }
+        // Always re-render: the entry's folds replace the config default.
+        self.set_folds_from_keys(e.fm_folded, &e.folded_headings);
         self.relayout_raw(e.raw);
         // The layout may differ from when the entry was made (resize,
         // sidebar width): place the cursor by its source byte, at the same

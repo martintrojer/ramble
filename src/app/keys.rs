@@ -53,8 +53,26 @@ pub enum Action {
     CursorToTop,
     /// `zb`
     CursorToBottom,
-    /// `za`, or `Enter` on the marker: fold or expand the front matter.
-    ToggleFrontMatter,
+    /// `za` / `zA`, or `Enter` on the marker or a heading.
+    FoldToggle {
+        recursive: bool,
+    },
+    /// `zc` / `zC`
+    FoldClose {
+        recursive: bool,
+    },
+    /// `zo` / `zO`
+    FoldOpen {
+        recursive: bool,
+    },
+    /// `zm`
+    FoldMore,
+    /// `zr`
+    FoldLess,
+    /// `zM`
+    FoldCloseAll,
+    /// `zR`
+    FoldOpenAll,
     // Links and history.
     Follow,
     OpenExternal,
@@ -263,7 +281,16 @@ impl App {
                 ('z', 'z') => KeyResult::Action(A::CenterCursor),
                 ('z', 't') => KeyResult::Action(A::CursorToTop),
                 ('z', 'b') => KeyResult::Action(A::CursorToBottom),
-                ('z', 'a') => KeyResult::Action(A::ToggleFrontMatter),
+                ('z', 'a') => KeyResult::Action(A::FoldToggle { recursive: false }),
+                ('z', 'A') => KeyResult::Action(A::FoldToggle { recursive: true }),
+                ('z', 'c') => KeyResult::Action(A::FoldClose { recursive: false }),
+                ('z', 'C') => KeyResult::Action(A::FoldClose { recursive: true }),
+                ('z', 'o') => KeyResult::Action(A::FoldOpen { recursive: false }),
+                ('z', 'O') => KeyResult::Action(A::FoldOpen { recursive: true }),
+                ('z', 'm') => KeyResult::Action(A::FoldMore),
+                ('z', 'r') => KeyResult::Action(A::FoldLess),
+                ('z', 'M') => KeyResult::Action(A::FoldCloseAll),
+                ('z', 'R') => KeyResult::Action(A::FoldOpenAll),
                 ('Z', 'Z') => KeyResult::Action(A::Quit),
                 (']', 'l') => KeyResult::Action(A::LinkMotion(true, count)),
                 ('[', 'l') => KeyResult::Action(A::LinkMotion(false, count)),
@@ -319,7 +346,7 @@ impl App {
             KeyCode::Char('Y') => A::Visual(V::OpLines(count.unwrap_or(1).max(1))),
             KeyCode::Char('v') => A::Visual(V::Start(VK::Char)),
             KeyCode::Char('V') => A::Visual(V::Start(VK::Line)),
-            KeyCode::Enter if self.on_front_matter_marker() => A::ToggleFrontMatter,
+            KeyCode::Enter if self.enter_folds() => A::FoldToggle { recursive: false },
             KeyCode::Enter => A::Follow,
             KeyCode::Tab => A::Forward,
             KeyCode::Char('q') => A::Quit,
@@ -377,7 +404,13 @@ impl App {
             A::CenterCursor => self.center_cursor(),
             A::CursorToTop => self.cursor_to_top(),
             A::CursorToBottom => self.cursor_to_bottom(),
-            A::ToggleFrontMatter => self.toggle_front_matter(),
+            A::FoldToggle { recursive } => self.fold_toggle(recursive),
+            A::FoldClose { recursive } => self.fold_close(recursive),
+            A::FoldOpen { recursive } => self.fold_open(recursive),
+            A::FoldMore => self.fold_more(),
+            A::FoldLess => self.fold_less(),
+            A::FoldCloseAll => self.fold_close_all(),
+            A::FoldOpenAll => self.fold_open_all(),
             A::Follow => self.follow(),
             A::OpenExternal => self.open_external(),
             A::Back => self.back(),

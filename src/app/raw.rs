@@ -23,21 +23,21 @@ impl App {
             return;
         }
         let anchor = self.cursor_anchor();
+        let fold_byte = self.fold_cursor_byte();
         let visual = self.visual_anchors();
         self.relayout_raw(on);
-        self.restore_anchor(anchor);
+        // Leaving raw view, a cursor inside a folded body goes to its heading.
+        self.fold_place(anchor, fold_byte);
         self.restore_visual_anchors(visual);
         self.keep_visible();
     }
 
     /// Re-lay out the current page raw (or rendered) without moving the
-    /// cursor. Reload and history restore call this before placing it.
+    /// cursor, always re-rendering (the folds may have changed). Reload
+    /// and history restore call this before placing it.
     pub(super) fn relayout_raw(&mut self, on: bool) {
         let Some(p) = &self.page else { return };
-        if p.raw == on {
-            return;
-        }
-        let rendered = self.render_page(&p.doc, on, p.fm_expanded);
+        let rendered = self.render_page(&p.doc, on, &p.folds);
         if let Some(p) = &mut self.page {
             p.raw = on;
             p.rendered = rendered;

@@ -257,8 +257,12 @@ impl App {
             return;
         };
         let anchor = self.cursor_anchor();
+        let fold_byte = self.fold_cursor_byte();
         let (scroll, status, raw) = (self.scroll, self.status.clone(), self.raw());
-        let fm_expanded = self.front_matter_expanded();
+        let folds = self
+            .page
+            .as_ref()
+            .map(|p| (p.folds.fm_folded, super::fold::fold_keys(&p.doc, &p.folds)));
         let view = self.tree().map(Tree::view);
         if !self.open_bytes(&path, &bytes) {
             return;
@@ -269,13 +273,10 @@ impl App {
         if let (Some(v), Some(t)) = (view, self.tree_mut()) {
             t.restore_view(v);
         }
-        // Set before the raw layout, which reads it; a no-op when folded.
-        if let Some(p) = &mut self.page {
-            p.fm_expanded = fm_expanded;
-        }
-        if fm_expanded && !raw {
-            let (cols, rows) = self.size;
-            self.resize(cols, rows);
+        // The carried folds replace the config default; set before the
+        // layout, which reads them. New headings start unfolded.
+        if let Some((fm_folded, keys)) = &folds {
+            self.set_folds_from_keys(*fm_folded, keys);
         }
         self.relayout_raw(raw);
         self.banner = None;
@@ -283,7 +284,7 @@ impl App {
             self.status = status;
         }
         self.scroll = scroll.min(self.max_scroll());
-        self.restore_anchor(anchor);
+        self.fold_place(anchor, fold_byte);
         self.keep_visible();
         self.on_reloaded();
     }

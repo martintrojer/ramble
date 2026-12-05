@@ -398,6 +398,28 @@ impl Document {
         })
     }
 
+    /// All top-level headings' `(block_idx, FoldKey)` in a single O(N) pass.
+    pub fn top_level_fold_keys(&self) -> Vec<(usize, FoldKey)> {
+        use std::collections::HashMap;
+        let slugs: HashMap<(usize, usize, u8), &str> = self
+            .headings
+            .iter()
+            .map(|h| ((h.range.start, h.range.end, h.level), h.slug.as_str()))
+            .collect();
+        let mut counts: HashMap<(u8, &str), usize> = HashMap::new();
+        let mut out = Vec::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            if let Block::Heading { level, range, .. } = b
+                && let Some(&slug) = slugs.get(&(range.start, range.end, *level))
+            {
+                let occ = counts.entry((*level, slug)).or_insert(0);
+                out.push((i, (*level, slug.to_string(), *occ)));
+                *occ += 1;
+            }
+        }
+        out
+    }
+
     /// The [`FoldKey`] of the top-level heading at `block_idx`.
     pub fn fold_key(&self, block_idx: usize) -> Option<FoldKey> {
         let Some(Block::Heading { level, range, .. }) = self.blocks.get(block_idx) else {

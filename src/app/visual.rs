@@ -96,6 +96,9 @@ pub(super) struct VisualState {
     anchor: Cursor,
     /// The last selection, for `gv`.
     last: Option<Selection>,
+    /// Source anchors of `last`, preserved across fold/unfold cycles so
+    /// closing and reopening a fold does not permanently retarget `gv`.
+    last_anchors: Option<SelectionAnchors>,
     /// Count typed before `y`.
     op_count: Option<usize>,
 }
@@ -372,20 +375,27 @@ impl App {
             cursor: self
                 .visual_kind()
                 .map(|_| (self.cursor, self.anchor_at(self.cursor))),
-            last: self.visual.last.map(|s| SelectionAnchors {
-                kind: s.kind,
-                anchor: self.anchor_at(s.anchor),
-                cursor: self.anchor_at(s.cursor),
+            last: self.visual.last_anchors.or_else(|| {
+                self.visual.last.map(|s| SelectionAnchors {
+                    kind: s.kind,
+                    anchor: self.anchor_at(s.anchor),
+                    cursor: self.anchor_at(s.cursor),
+                })
             }),
         }
     }
 
     /// Put the visual selections back on their source bytes after a
     /// re-layout. A position that no longer maps keeps its row and column,
-    /// clamped to the page.
+    /// clamped to the page; endpoints hidden inside a fold project to the
+    /// fold's heading row while keeping `last_anchors` intact for when it
+    /// reopens.
     pub(super) fn restore_visual_anchors(&mut self, a: VisualAnchors) {
         let last_row = self.last_row();
         let place = |app: &Self, old: Cursor, anchor: Option<Anchor>| {
+            if let Some(row) = anchor.and_then(|(b, _)| app.fold_hidden_row(b)) {
+                return Cursor { row, col: 0 };
+            }
             app.reanchor(old, anchor).unwrap_or(Cursor {
                 row: old.row.min(last_row),
                 col: old.col,
@@ -404,11 +414,18 @@ impl App {
                 anchor: place(self, s.anchor, sa.anchor),
                 cursor: place(self, s.cursor, sa.cursor),
             });
+            self.visual.last_anchors = Some(sa);
         }
     }
 
     fn visual_cancel(&mut self) {
-        self.visual.last = self.selection();
+        let s = self.selection();
+        self.visual.last = s;
+        self.visual.last_anchors = s.map(|s| SelectionAnchors {
+            kind: s.kind,
+            anchor: self.anchor_at(s.anchor),
+            cursor: self.anchor_at(s.cursor),
+        });
         self.mode = Mode::Normal;
     }
 
