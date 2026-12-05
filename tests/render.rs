@@ -985,3 +985,288 @@ fn blank_or_unbalanced_conversion_keeps_raw_source() {
     let (_, page) = render_md("$$\\{x$$\n", 40, true);
     assert_eq!(all_rows(&page), vec!["\\{x"]);
 }
+
+// ---------------------------------------------------------------------------
+// Folding
+
+mod folding {
+    use super::rng;
+    use ramble::config::FoldLevel;
+    use ramble::doc::{Document, parse};
+    use ramble::render::{
+        FOLD_CLOSED, FOLD_OPEN, FoldState, RenderedPage, Theme, render, render_page, render_raw,
+    };
+
+    fn page(src: &str, width: u16, folded: &[usize]) -> (Document, RenderedPage) {
+        let d = parse(src.into());
+        let f = FoldState {
+            fm_folded: true,
+            headings: folded.iter().copied().collect(),
+        };
+        let p = render_page(&d, width, &Theme::catppuccin_mocha(), &f);
+        (d, p)
+    }
+
+    fn text(p: &RenderedPage) -> Vec<String> {
+        p.lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    const SRC: &str = "# A\n\none\ntwo\n\n## B\n\nthree\n\n# C\n\nfour\n";
+
+    #[test]
+    fn glyphs_are_shared() {
+        assert_eq!(FOLD_CLOSED, "▸");
+        assert_eq!(FOLD_OPEN, "▾");
+    }
+
+    #[test]
+    fn from_config_folds_foldable_headings_at_or_below_level() {
+        let d = parse("# A\n\n## B\n\n### E\n\n## C\n\ntext\n\n# D\n".into());
+        let f = |l| FoldState::from_config(&d, l, true).headings;
+        assert!(f(FoldLevel::Off).is_empty());
+        // blocks: 0 A, 1 B, 2 E, 3 C, 4 text, 5 D. E and D have no body.
+        assert_eq!(f(FoldLevel::Level(1)), [0, 1, 3].into());
+        assert_eq!(f(FoldLevel::Level(2)), [1, 3].into());
+        assert_eq!(f(FoldLevel::Level(3)), Default::default());
+        assert!(FoldState::from_config(&d, FoldLevel::Off, true).fm_folded);
+        assert!(!FoldState::from_config(&d, FoldLevel::Off, false).fm_folded);
+    }
+
+    #[test]
+    fn unfolded_equals_print_layout() {
+        let (d, p) = page(SRC, 30, &[]);
+        let print = render(&d, 30, &Theme::catppuccin_mocha());
+        assert_eq!(text(&p), text(&print));
+        assert_eq!(p.fm_rows, 0..0);
+    }
+
+    #[test]
+    fn folded_heading_shows_prefix_suffix_and_rule() {
+        let (_, p) = page(SRC, 30, &[0]);
+        let rule = |c: &str| c.repeat(30);
+        assert_eq!(
+            text(&p),
+            [
+                "▸ A · 6 lines".to_string(),
+                rule("━"),
+                String::new(),
+                "C".into(),
+                rule("━"),
+                String::new(),
+                "four".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn folded_heading_style_is_dim_and_srcmap_drawn_only() {
+        let (d, p) = page(SRC, 30, &[0]);
+        let spans = &p.lines[0].spans;
+        let muted = Some(Theme::catppuccin_mocha().palette.muted);
+        assert_eq!(spans[0].content, "▸ ");
+        assert_eq!(spans[0].style.fg, muted);
+        assert_eq!(spans.last().unwrap().content, " · 6 lines");
+        assert_eq!(spans.last().unwrap().style.fg, muted);
+        let segs: Vec<_> = p
+            .srcmap
+            .segments
+            .iter()
+            .filter(|s| s.span.row == 0)
+            .collect();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].span.col_start, 2);
+        assert_eq!(segs[0].span.col_end, 3);
+        assert_eq!(&d.source[segs[0].src.clone()], "A");
+        // Hidden body bytes are never drawn.
+        assert!(p.srcmap.spans_for(rng(SRC, "one")).is_empty());
+        assert!(p.srcmap.spans_for(rng(SRC, "three")).is_empty());
+    }
+
+    #[test]
+    fn singular_line_count() {
+        let (_, p) = page("# A\n\nx\n", 30, &[0]);
+        assert_eq!(text(&p)[0], "▸ A · 1 line");
+    }
+
+    #[test]
+    fn nested_fold_hides_inner_headings_and_separators() {
+        let (_, p) = page(SRC, 30, &[0, 1]);
+        let t = text(&p);
+        assert!(t.iter().all(|l| !l.contains("one") && !l.contains("three")));
+        // A folded: next visible block is C, one blank between.
+        assert_eq!(t[2], "");
+        assert_eq!(t[3], "C");
+        // Folding only the inner leaves A's own body.
+        let (_, p) = page(SRC, 30, &[2]);
+        let t = text(&p);
+        assert_eq!(t[3], "one two");
+        assert!(t.iter().any(|l| l.starts_with("▸ B · 1 line")));
+        assert!(t.iter().all(|l| !l.contains("three")));
+    }
+
+    #[test]
+    fn no_trailing_or_double_blank_rows() {
+        let (_, p) = page("# A\n\nx\n\n## B\n\ny\n", 30, &[0]);
+        assert_eq!(text(&p).len(), 2);
+        let (_, p) = page("intro\n\n# A\n\nx\n\n# B\n\ny\n", 30, &[1, 3]);
+        let t = text(&p);
+        assert_eq!(t.iter().filter(|l| l.is_empty()).count(), 2);
+        assert!(!t.last().unwrap().is_empty());
+    }
+
+    #[test]
+    fn long_heading_wraps_with_indent_and_suffix_row() {
+        let (_, p) = page("### aaa bbb ccc ddd\n\nx\n", 10, &[0]);
+        let t = text(&p);
+        assert_eq!(t[0], "▸ aaa bbb");
+        assert_eq!(t[1], "  ccc ddd");
+        assert_eq!(t[2], "  · 1 line");
+        assert!(p.srcmap.segments.iter().all(|s| s.span.col_start >= 2));
+        assert_eq!(p.row_blocks, vec![Some(0); 3]);
+    }
+
+    #[test]
+    fn suffix_stays_on_last_row_when_it_fits() {
+        let (_, p) = page("### aaa bbb\n\nx\n", 24, &[0]);
+        assert_eq!(text(&p), ["▸ aaa bbb · 1 line"]);
+    }
+
+    #[test]
+    fn row_blocks_cover_blocks_and_separators() {
+        let (_, p) = page(SRC, 30, &[]);
+        assert_eq!(p.row_blocks.len(), p.lines.len());
+        let t = text(&p);
+        for (i, line) in t.iter().enumerate() {
+            match line.as_str() {
+                "one" | "two" => assert_eq!(p.row_blocks[i], Some(1)),
+                "three" => assert_eq!(p.row_blocks[i], Some(3)),
+                "four" => assert_eq!(p.row_blocks[i], Some(5)),
+                "" => assert_eq!(p.row_blocks[i], None),
+                _ => {}
+            }
+        }
+        // Heading text and its rule belong to the heading block.
+        assert_eq!(p.row_blocks[0], Some(0));
+        assert_eq!(p.row_blocks[1], Some(0));
+        let (_, p) = page(SRC, 30, &[0]);
+        assert_eq!(
+            p.row_blocks,
+            [Some(0), Some(0), None, Some(4), Some(4), None, Some(5)]
+        );
+    }
+
+    #[test]
+    fn heading_rows_are_exact() {
+        let src = "# A\n\n### E\n\n> ## Q\n\n- ### L\n\n# C\n\nx\n";
+        let (d, p) = page(src, 30, &[]);
+        let t = text(&p);
+        assert_eq!(d.headings.len(), 5);
+        for (h, row) in d.headings.iter().zip(&p.heading_rows) {
+            let row = row.expect("visible");
+            let title = &src[h.range.clone()];
+            assert!(
+                t[row].contains(title.trim_start_matches(['#', ' ']).trim()),
+                "{title:?} row {row}: {:?}",
+                t[row]
+            );
+        }
+        // Empty ### E still has its row.
+        assert_eq!(t[p.heading_rows[1].unwrap()], "E");
+    }
+
+    #[test]
+    fn hidden_headings_have_no_row() {
+        let (d, p) = page(SRC, 30, &[0]);
+        assert_eq!(d.headings.len(), 3);
+        assert_eq!(p.heading_rows, vec![Some(0), None, Some(3)]);
+    }
+
+    #[test]
+    fn front_matter_rows_and_glyph() {
+        let src = "---\na: 1\nb: 2\n---\n\n# H\n\nx\n";
+        let d = parse(src.into());
+        let th = Theme::catppuccin_mocha();
+        let folded = render_page(
+            &d,
+            30,
+            &th,
+            &FoldState {
+                fm_folded: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(folded.fm_rows, 0..1);
+        assert_eq!(text(&folded)[0], "▸ front matter · 2 keys");
+        assert_eq!(folded.row_blocks[0], None);
+        let open = render_page(&d, 30, &th, &FoldState::default());
+        assert_eq!(open.fm_rows, 0..3);
+        assert_eq!(text(&open)[0], "▾ front matter");
+        assert!(open.row_blocks[..4].iter().all(Option::is_none));
+        assert_eq!(open.row_blocks[4], Some(0));
+        assert_eq!(open.heading_rows, vec![Some(4)]);
+    }
+
+    #[test]
+    fn print_and_raw_ignore_folds() {
+        let src = "---\na: 1\n---\n\n# A\n\nx\n\n## B\n\ny\n";
+        let d = parse(src.into());
+        let th = Theme::catppuccin_mocha();
+        let print = render(&d, 30, &th);
+        assert_eq!(print.fm_rows, 0..0);
+        assert_eq!(print.row_blocks.len(), print.lines.len());
+        assert_eq!(print.heading_rows.len(), 2);
+        assert!(print.heading_rows.iter().all(Option::is_some));
+        let raw = render_raw(&d, 30, &th);
+        assert_eq!(raw.fm_rows, 0..0);
+        assert_eq!(raw.row_blocks.len(), raw.lines.len());
+        let t = text(&raw);
+        assert_eq!(t[raw.heading_rows[0].unwrap()], "# A");
+        assert_eq!(t[raw.heading_rows[1].unwrap()], "## B");
+    }
+
+    #[test]
+    fn raw_heading_rows_count_wrapped_lines() {
+        let src = "aaaaaaaaaaaaaaaaaaaa\n\n# H\n";
+        let d = parse(src.into());
+        let raw = render_raw(&d, 8, &Theme::catppuccin_mocha());
+        assert_eq!(raw.heading_rows, vec![Some(4)]);
+    }
+
+    #[test]
+    fn raw_heading_row_tracks_wrapped_nested_heading_start() {
+        let src = "1234. ### H\n";
+        let d = parse(src.into());
+        let raw = render_raw(&d, 4, &Theme::catppuccin_mocha());
+        // Row 0: "1234", Row 1: ". ##", Row 2: "# H" — heading starts at byte 6 on row 1.
+        assert_eq!(raw.heading_rows, vec![Some(1)]);
+    }
+
+    #[test]
+    fn folded_heading_wraps_suffix_with_indent_at_narrow_width() {
+        let (_, p) = page("### A\n\nx\n", 5, &[0]);
+        let t = text(&p);
+        assert_eq!(t[0], "▸ A");
+        for line in &t[1..] {
+            assert!(
+                line.starts_with("  "),
+                "wrapped suffix line should keep 2-col indent: {t:?}"
+            );
+        }
+        // Very narrow widths do not panic or emit blank-only rows.
+        for w in 1..=3 {
+            let (_, p) = page("### A\n\nx\n", w, &[0]);
+            assert!(!p.lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn nested_blank_separators_have_none_row_block() {
+        let (_, p) = page("> a\n>\n> b\n", 2, &[]);
+        let t = text(&p);
+        assert_eq!(t, ["a", "", "b"]);
+        assert_eq!(p.row_blocks, [Some(0), None, Some(0)]);
+    }
+}

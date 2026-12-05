@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ramble::app::{App, Clipboard, StartOptions, StartTarget};
 use ramble::config::{Config, SidebarShow};
 use ramble::doc::{FmKind, parse};
-use ramble::render::{Theme, render, render_page, to_ansi};
+use ramble::render::{FoldState, Theme, render, render_page, to_ansi};
 use tempfile::TempDir;
 
 const SRC: &str = "---\ntitle: \"Hello\"\ndate: 2024-01-05\ntags: [rust, tui]\n\
@@ -17,12 +17,19 @@ const SRC: &str = "---\ntitle: \"Hello\"\ndate: 2024-01-05\ntags: [rust, tui]\n\
                    description: a rather long description that will not fit in the row\n\
                    ---\n\n# Body\n\nSee [b](b.md).\n";
 
+fn fm(fm_folded: bool) -> FoldState {
+    FoldState {
+        fm_folded,
+        ..Default::default()
+    }
+}
+
 fn rows(src: &str, width: u16, expanded: bool) -> Vec<String> {
     let page = render_page(
         &parse(src.into()),
         width,
         &Theme::catppuccin_mocha(),
-        expanded,
+        &fm(!expanded),
     );
     page.lines
         .iter()
@@ -38,7 +45,12 @@ fn folded_marker_with_key_count() {
     assert_eq!(r[2], "Body");
     let one = rows("---\na: 1\n---\n\ntext\n", 40, false);
     assert_eq!(one[0], "▸ front matter · 1 key");
-    let page = render_page(&parse(SRC.into()), 40, &Theme::catppuccin_mocha(), false);
+    let page = render_page(
+        &parse(SRC.into()),
+        40,
+        &Theme::catppuccin_mocha(),
+        &fm(true),
+    );
     let dim = page.lines[0].spans[0].style.fg;
     assert_eq!(dim, Some(ramble::theme::MOCHA.muted), "the marker is dim");
 }
@@ -73,7 +85,12 @@ fn expanded_rows_in_source_order_padded_and_clipped() {
         ]
     );
     assert!(unicode_width::UnicodeWidthStr::width(r[7].as_str()) <= 40);
-    let page = render_page(&parse(SRC.into()), 40, &Theme::catppuccin_mocha(), true);
+    let page = render_page(
+        &parse(SRC.into()),
+        40,
+        &Theme::catppuccin_mocha(),
+        &fm(false),
+    );
     let row = &page.lines[1].spans;
     assert_eq!(
         row[0].style.fg,
@@ -313,7 +330,7 @@ fn resize_keeps_the_cursor_on_an_entry_row_and_fold_moves_it_to_the_marker() {
 fn a_byte_order_mark_does_not_hide_the_front_matter() {
     let doc = ramble::doc::from_bytes(b"\xEF\xBB\xBF---\ntitle: T\n---\n\n# Body\n").unwrap();
     assert!(doc.front_matter.is_some());
-    let page = render_page(&doc, 40, &Theme::catppuccin_mocha(), false);
+    let page = render_page(&doc, 40, &Theme::catppuccin_mocha(), &fm(true));
     let first: String = page.lines[0]
         .spans
         .iter()

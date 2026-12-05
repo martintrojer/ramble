@@ -1,6 +1,7 @@
 //! Layout of a [`Document`](crate::doc::Document) for one width into
 //! styled lines plus a source map.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -13,6 +14,7 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::config::FoldLevel;
 use crate::doc::{self, AlertKind, Alignment, Block, CodePiece, Document, Inline, ListItem};
 use crate::theme::Palette;
 
@@ -134,6 +136,44 @@ impl SrcMap {
     }
 }
 
+/// Glyph of a folded front matter or heading.
+pub const FOLD_CLOSED: &str = "▸";
+/// Glyph of expanded front matter.
+pub const FOLD_OPEN: &str = "▾";
+
+/// What a page has folded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FoldState {
+    /// Front matter folded (meaningful only when the document has any).
+    pub fm_folded: bool,
+    /// Block indices in `doc.blocks` of folded foldable top-level headings.
+    pub headings: BTreeSet<usize>,
+}
+
+impl FoldState {
+    /// The state a page opens with: every foldable top-level heading of
+    /// level `fold` or deeper folded, front matter per `fold_front_matter`.
+    pub fn from_config(doc: &Document, fold: FoldLevel, fold_front_matter: bool) -> Self {
+        let headings = match fold {
+            FoldLevel::Off => BTreeSet::new(),
+            FoldLevel::Level(n) => doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| {
+                    matches!(b, Block::Heading { level, .. } if *level >= n)
+                        && doc.section_body_range(*i).is_some()
+                })
+                .map(|(i, _)| i)
+                .collect(),
+        };
+        Self {
+            fm_folded: fold_front_matter,
+            headings,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
     pub lines: Vec<Line<'static>>,
@@ -146,6 +186,15 @@ pub struct RenderedPage {
     /// source text, or a fallback byte (blank code lines, empty raw
     /// lines). False for blank separators.
     pub anchored: Vec<bool>,
+    /// Rendered rows of the front matter (its marker and entries, not the
+    /// blank after it); empty when absent, in print and in raw view.
+    pub fm_rows: Range<usize>,
+    /// For each rendered row, the top-level block it belongs to; `None`
+    /// for front matter, separators between blocks, and raw view rows.
+    pub row_blocks: Vec<Option<usize>>,
+    /// Parallel to `doc.headings`: the first rendered row of each heading,
+    /// `None` for one hidden inside a folded heading.
+    pub heading_rows: Vec<Option<usize>>,
 }
 
 /// Lay out `doc` at `width` columns, front matter left out (print mode).
@@ -154,26 +203,31 @@ pub fn render(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
 }
 
 /// [`render`] for the normal view: front matter, if any, first, as a
-/// folded marker row or (`expanded`) the marker and one row per entry.
-pub fn render_page(doc: &Document, width: u16, theme: &Theme, expanded: bool) -> RenderedPage {
+/// folded marker row or (unfolded) the marker and one row per entry, and
+/// the headings in `folds` folded.
+pub fn render_page(doc: &Document, width: u16, theme: &Theme, folds: &FoldState) -> RenderedPage {
     let inlines = |r| doc::inlines(doc, r);
     let mut r = Renderer::new(doc, width, theme, &inlines);
+    let mut fm_rows = 0..0;
     if let Some(fm) = &doc.fm {
-        r.front_matter(fm, &doc.fm_fields, expanded);
+        r.front_matter(fm, &doc.fm_fields, !folds.fm_folded);
+        fm_rows = 0..r.lines.len() - 1;
     }
-    r.blocks(&doc.blocks, true);
-    r.finish()
+    r.top_blocks(doc, Some(&folds.headings));
+    let mut page = r.finish(doc);
+    page.fm_rows = fm_rows;
+    page
 }
 
 /// Text of the folded front-matter marker row.
 pub fn front_matter_marker(fm: &Frontmatter, fields: &[Field], expanded: bool) -> String {
     if expanded {
-        return "▾ front matter".into();
+        return format!("{FOLD_OPEN} front matter");
     }
     match fields.len() {
-        _ if !fm.parsed() => "▸ front matter · unparsed".into(),
-        1 => "▸ front matter · 1 key".into(),
-        n => format!("▸ front matter · {n} keys"),
+        _ if !fm.parsed() => format!("{FOLD_CLOSED} front matter · unparsed"),
+        1 => format!("{FOLD_CLOSED} front matter · 1 key"),
+        n => format!("{FOLD_CLOSED} front matter · {n} keys"),
     }
 }
 
@@ -190,8 +244,8 @@ pub fn render_with(
     inlines: &dyn Fn(Range<usize>) -> Vec<Inline>,
 ) -> RenderedPage {
     let mut r = Renderer::new(doc, width, theme, inlines);
-    r.blocks(&doc.blocks, true);
-    r.finish()
+    r.top_blocks(doc, None);
+    r.finish(doc)
 }
 
 /// Lay out `doc`'s source as-is for the raw view: one source line per row,
@@ -201,15 +255,21 @@ pub fn render_with(
 pub fn render_raw(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
     let none = |_: Range<usize>| Vec::new();
     let mut r = Renderer::new(doc, width, theme, &none);
-    r.raw(&doc.links);
-    RenderedPage {
-        lines: r.lines,
-        srcmap: SrcMap {
-            segments: r.segments,
-        },
-        source_lines: r.source_lines,
-        anchored: r.anchored,
-    }
+    let line_rows = r.raw(&doc.links);
+    let mut page = r.finish(doc);
+    page.heading_rows = doc
+        .headings
+        .iter()
+        .map(|h| {
+            page.srcmap.row_for(h.range.start).or_else(|| {
+                let line = doc.source[..h.range.start.min(doc.source.len())]
+                    .matches('\n')
+                    .count();
+                line_rows.get(line).copied()
+            })
+        })
+        .collect();
+    page
 }
 
 /// Write `page` as ANSI-coloured text (truecolor) with a trailing newline
@@ -546,6 +606,11 @@ struct Renderer<'a> {
     segments: Vec<Segment>,
     source_lines: Vec<usize>,
     anchored: Vec<bool>,
+    /// Top-level block being laid out.
+    cur_block: Option<usize>,
+    row_blocks: Vec<Option<usize>>,
+    /// First row of each heading block, by (range, level).
+    heading_first: BTreeMap<(usize, usize, u8), usize>,
 }
 
 impl<'a> Renderer<'a> {
@@ -570,10 +635,22 @@ impl<'a> Renderer<'a> {
             segments: Vec::new(),
             source_lines: Vec::new(),
             anchored: Vec::new(),
+            cur_block: None,
+            row_blocks: Vec::new(),
+            heading_first: BTreeMap::new(),
         }
     }
 
-    fn finish(self) -> RenderedPage {
+    fn finish(self, doc: &Document) -> RenderedPage {
+        let heading_rows = doc
+            .headings
+            .iter()
+            .map(|h| {
+                self.heading_first
+                    .get(&(h.range.start, h.range.end, h.level))
+                    .copied()
+            })
+            .collect();
         RenderedPage {
             lines: self.lines,
             srcmap: SrcMap {
@@ -581,6 +658,9 @@ impl<'a> Renderer<'a> {
             },
             source_lines: self.source_lines,
             anchored: self.anchored,
+            fm_rows: 0..0,
+            row_blocks: self.row_blocks,
+            heading_rows,
         }
     }
 
@@ -799,10 +879,13 @@ impl<'a> Renderer<'a> {
         let line = byte.map_or(prev, |b| self.line_of(b).max(prev));
         self.source_lines.push(line);
         self.anchored.push(byte.is_some());
+        self.row_blocks.push(self.cur_block);
     }
 
     fn blank(&mut self) {
+        let saved = self.cur_block.take();
         self.emit_row(Vec::new(), None);
+        self.cur_block = saved;
     }
 
     fn with_prefix(&mut self, first: Vec<Cell>, rest: Vec<Cell>, f: impl FnOnce(&mut Self)) {
@@ -958,6 +1041,120 @@ impl<'a> Renderer<'a> {
         wrap(self.tokens(inlines, base), avail, base)
     }
 
+    /// The document's top-level blocks. Blocks hidden by a folded heading
+    /// in `folded` are skipped before any separator is emitted.
+    fn top_blocks(&mut self, doc: &Document, folded: Option<&BTreeSet<usize>>) {
+        let mut hidden_until = 0;
+        let mut emitted = false;
+        for (i, block) in doc.blocks.iter().enumerate() {
+            if i < hidden_until {
+                continue;
+            }
+            if emitted {
+                self.cur_block = None;
+                self.blank();
+            }
+            emitted = true;
+            self.cur_block = Some(i);
+            let fold = folded
+                .is_some_and(|f| f.contains(&i))
+                .then(|| doc.section_body_range(i))
+                .flatten()
+                .map(|_| (doc.section_end(i), doc.section_hidden_lines(i)));
+            match (block, fold) {
+                (
+                    Block::Heading {
+                        level,
+                        range,
+                        inline,
+                    },
+                    Some((end, lines)),
+                ) => {
+                    hidden_until = end;
+                    self.folded_heading(*level, range, inline, lines);
+                }
+                _ => self.block(block),
+            }
+        }
+        self.cur_block = None;
+    }
+
+    fn folded_heading(&mut self, level: u8, range: &Range<usize>, inline: &Range<usize>, n: usize) {
+        self.heading_first
+            .insert((range.start, range.end, level), self.lines.len());
+        let style = heading_style(self.p, level);
+        let dim = Style::new().fg(self.p.muted);
+        let avail = self.avail();
+        let (lead_w, first_lead, rest_lead) = if avail >= 3 {
+            (2usize, format!("{FOLD_CLOSED} "), "  ")
+        } else if avail == 2 {
+            (1usize, FOLD_CLOSED.to_string(), " ")
+        } else {
+            (0usize, String::new(), "")
+        };
+        let inner = avail.saturating_sub(lead_w).max(1);
+        let mut rows = self.wrapped_inline(inline, style, inner);
+        if rows.is_empty() && lead_w > 0 {
+            rows.push(Vec::new());
+        }
+        let suffix = format!(" · {n} {}", if n == 1 { "line" } else { "lines" });
+        let sw = UnicodeWidthStr::width(suffix.as_str());
+        let last = rows.last().map_or(0, |r| width_of(r));
+        if !rows.is_empty() && lead_w + last + sw <= avail {
+            rows.last_mut()
+                .expect("rows is non-empty")
+                .extend(deco_cells(&suffix, dim));
+        } else {
+            let trimmed = suffix.trim_start();
+            let suffix_cells = deco_cells(trimmed, dim);
+            let mut cur = Vec::new();
+            let mut cur_w = 0usize;
+            for cell in suffix_cells {
+                let cw = cell.w.max(1);
+                if cur_w > 0 && cur_w + cw > inner {
+                    rows.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                cur_w += cw;
+                cur.push(cell);
+            }
+            if !cur.is_empty() {
+                rows.push(cur);
+            }
+        }
+        if lead_w == 0 {
+            self.emit(deco_cells(FOLD_CLOSED, dim), Some(range.start));
+            for row in rows {
+                self.emit(row, Some(range.start));
+            }
+        } else {
+            for (k, row) in rows.into_iter().enumerate() {
+                let lead = if k == 0 {
+                    first_lead.as_str()
+                } else {
+                    rest_lead
+                };
+                let mut cells = deco_cells(lead, dim);
+                cells.extend(row);
+                self.emit(cells, Some(range.start));
+            }
+        }
+        self.heading_rule(level, range);
+    }
+
+    fn heading_rule(&mut self, level: u8, range: &Range<usize>) {
+        if level <= 2 {
+            let ch = if level == 1 { "━" } else { "─" };
+            let rule = ch.repeat(self.avail());
+            let style = Style::new().fg(if level == 1 {
+                self.p.purple
+            } else {
+                self.p.muted
+            });
+            self.emit(deco_cells(&rule, style), Some(range.start));
+        }
+    }
+
     fn blocks(&mut self, blocks: &[Block], separate: bool) {
         for (i, block) in blocks.iter().enumerate() {
             if i > 0 && separate {
@@ -974,6 +1171,8 @@ impl<'a> Renderer<'a> {
                 range,
                 inline,
             } => {
+                self.heading_first
+                    .insert((range.start, range.end, *level), self.lines.len());
                 let style = heading_style(self.p, *level);
                 let rows = self.wrapped_inline(inline, style, self.avail());
                 if rows.is_empty() {
@@ -982,16 +1181,7 @@ impl<'a> Renderer<'a> {
                 for row in rows {
                     self.emit(row, Some(range.start));
                 }
-                if *level <= 2 {
-                    let ch = if *level == 1 { "━" } else { "─" };
-                    let rule = ch.repeat(self.avail());
-                    let style = Style::new().fg(if *level == 1 {
-                        self.p.purple
-                    } else {
-                        self.p.muted
-                    });
-                    self.emit(deco_cells(&rule, style), Some(range.start));
-                }
+                self.heading_rule(*level, range);
             }
             Block::Paragraph { range, inline } => {
                 if self.standalone_math(range, inline) {
@@ -1177,7 +1367,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// The raw view: every source line, highlighted as Markdown.
-    fn raw(&mut self, links: &[doc::Link]) {
+    /// Lay out the raw view; returns the first row of each source line.
+    fn raw(&mut self, links: &[doc::Link]) -> Vec<usize> {
+        let mut line_rows = Vec::new();
         let ss = syntaxes();
         let syntax = ss
             .find_syntax_by_name("Markdown")
@@ -1213,9 +1405,11 @@ impl<'a> Renderer<'a> {
                 }
                 b += piece.len();
             }
+            line_rows.push(self.lines.len());
             self.emit(cells, Some(offset));
             offset = end;
         }
+        line_rows
     }
 
     fn table(

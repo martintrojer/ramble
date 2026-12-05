@@ -92,7 +92,15 @@ impl App {
         if raw {
             render::render_raw(doc, width, &self.theme)
         } else {
-            render::render_page(doc, width, &self.theme, fm_expanded)
+            render::render_page(
+                doc,
+                width,
+                &self.theme,
+                &render::FoldState {
+                    fm_folded: !fm_expanded,
+                    ..Default::default()
+                },
+            )
         }
     }
 
