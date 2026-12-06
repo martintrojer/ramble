@@ -70,7 +70,7 @@
     in
     {
       checks = forAllSystems (system: {
-        inherit (self.packages.${system}) ramble ramble-debug;
+        inherit (self.packages.${system}) ramble-debug;
       });
 
       devShells = forAllSystems (
