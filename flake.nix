@@ -9,11 +9,8 @@
       ramble-package =
         {
           lib,
-          stdenv,
           rustPlatform,
           sqlite,
-          git,
-          tmux,
         }:
         rustPlatform.buildRustPackage {
           pname = "ramble";
@@ -40,14 +37,8 @@
 
           buildInputs = [ sqlite ];
 
-          nativeCheckInputs = [ git ] ++ lib.optional stdenv.hostPlatform.isLinux tmux;
-
-          preCheck = ''
-            export HOME="$(mktemp -d)"
-            export MDROOTS_CACHE_DIR="$(mktemp -d)"
-            export TMUX_TMPDIR="$(mktemp -d)"
-            export TERM=xterm-256color
-          '';
+          # Full test suite runs in CI via nix develop.
+          doCheck = false;
 
           postInstall = ''
             # fake-lsp is a test helper binary used by tests/lsp.rs, not part of the release.
