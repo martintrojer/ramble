@@ -39,25 +39,17 @@ notebook: backlinks, full-text search and tags with no setup.
 
 ## Install
 
-From [crates.io](https://crates.io/crates/ramble):
+macOS (Apple silicon) and Linux (`x86_64`, `aarch64`):
 
 ```sh
-cargo install ramble
+brew install martintrojer/tap/ramble                                  # Homebrew (macOS, Linux)
+mise use -g github:martintrojer/ramble                                # mise
+sudo dnf copr enable martintrojer/ramble && sudo dnf install ramble   # Fedora, EPEL 9/10
+nix profile install github:martintrojer/ramble                        # Nix
+cargo install --locked ramble                                         # crates.io
 ```
 
-Prebuilt binaries for macOS (Apple silicon) and Linux (x86_64, aarch64)
-are on the [releases page](https://github.com/martintrojer/ramble/releases), or with
-[mise](https://mise.jdx.dev): `mise use -g github:martintrojer/ramble`. From a
-checkout: `cargo install --path . --bin ramble`.
-
-With Nix (use `github:martintrojer/ramble/vVERSION` to pin a release):
-
-```sh
-nix profile install github:martintrojer/ramble
-```
-
-The flake provides `ramble`, `ramble-debug`, an overlay (`overlays.default`),
-and a dev shell (`nix develop`).
+Debian/Ubuntu APT repo, Arch Linux Pacman repo, static musl builds, Nix flake outputs, and release tarballs: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Use
 
