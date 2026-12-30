@@ -50,12 +50,9 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let buf = frame.buffer_mut();
     // Links a diagnostic covers: muted.
     let broken = app.broken_links();
-    for seg in &page.rendered.srcmap.segments {
+    for seg in page.rendered.srcmap.segments_in(top..bottom) {
         let span = seg.span;
-        if !seg.link.is_some_and(|i| broken.contains(&i))
-            || !on_screen(span.row)
-            || span.col_start as u16 >= area.width
-        {
+        if !seg.link.is_some_and(|i| broken.contains(&i)) || span.col_start as u16 >= area.width {
             continue;
         }
         let w = (span.col_end.min(area.width as usize) - span.col_start) as u16;

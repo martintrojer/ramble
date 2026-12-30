@@ -83,13 +83,28 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The first byte at or after `from` where a match starting with `first` can
+/// start; a char boundary when `from` is one.
+fn next_candidate(text: &str, from: usize, first: char, fold: bool) -> Option<usize> {
+    let rest = &text.as_bytes()[from..];
+    let at = match first.to_ascii_lowercase() {
+        // The Kelvin sign (U+212A, bytes E2 84 AA) also lowercases to `k`;
+        // it is the only non-ASCII char that lowercases to an ASCII one.
+        'k' | '\u{212A}' if fold => memchr::memchr3(b'k', b'K', 0xE2, rest),
+        c @ 'a'..='z' if fold => memchr::memchr2(c as u8, c.to_ascii_uppercase() as u8, rest),
+        c if c.is_ascii() => memchr::memchr(first as u8, rest),
+        _ => rest.iter().position(|b| !b.is_ascii()),
+    }?;
+    Some(from + at)
+}
+
 /// Literal matches of `pat` in `text`. Case-insensitive unless `pat` has
 /// an uppercase letter (smartcase); whole-word searches (`*` / `#`) are
 /// always case-insensitive, as in vim. Non-overlapping, in order.
 pub fn find_all(text: &str, pat: &str, whole_word: bool) -> Vec<Range<usize>> {
-    if pat.is_empty() {
+    let Some(first) = pat.chars().next() else {
         return Vec::new();
-    }
+    };
     let fold = whole_word || !pat.chars().any(char::is_uppercase);
     let eq = |a: char, b: char| {
         if fold {
@@ -100,7 +115,8 @@ pub fn find_all(text: &str, pat: &str, whole_word: bool) -> Vec<Range<usize>> {
     };
     let mut out = Vec::new();
     let mut i = 0;
-    while i < text.len() {
+    while let Some(at) = next_candidate(text, i, first, fold) {
+        i = at;
         let rest = &text[i..];
         let mut src = rest.char_indices();
         let mut end = None;
@@ -227,11 +243,8 @@ impl App {
         if hits.is_empty() {
             return Vec::new();
         }
-        let segments = &p.rendered.srcmap.segments;
-        let lo = segments.partition_point(|s| s.span.row < rows.start);
-        let hi = segments.partition_point(|s| s.span.row < rows.end);
         let mut spans = Vec::new();
-        for s in &segments[lo..hi] {
+        for s in p.rendered.srcmap.segments_in(rows) {
             let lo = hits.partition_point(|h| h.end <= s.src.start);
             let hi = hits.partition_point(|h| h.start < s.src.end);
             if lo == hi {
@@ -549,6 +562,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn smartcase_and_utf8() {
@@ -559,6 +573,87 @@ mod tests {
         assert_eq!(find_all("Foo foo FOO", "Foo", false), vec![0..3]);
         assert_eq!(find_all("é É x", "é", false), vec![0..2, 3..5]);
         assert!(find_all("abc", "", false).is_empty());
+    }
+
+    /// The char-by-char scanner `find_all` must agree with.
+    fn find_all_reference(text: &str, pat: &str, whole_word: bool) -> Vec<Range<usize>> {
+        let fold = whole_word || !pat.chars().any(char::is_uppercase);
+        let eq = |a: char, b: char| a == b || (fold && a.to_lowercase().eq(b.to_lowercase()));
+        let mut out = Vec::new();
+        let mut i = 0;
+        while let Some(c) = text[i..].chars().next() {
+            let mut rest = text[i..].chars();
+            let hit = !pat.is_empty() && pat.chars().all(|p| rest.next().is_some_and(|c| eq(c, p)));
+            let end = text.len() - rest.as_str().len();
+            if hit
+                && !(whole_word
+                    && (text[..i].chars().next_back().is_some_and(is_word)
+                        || text[end..].chars().next().is_some_and(is_word)))
+            {
+                out.push(i..end);
+                i = end;
+            } else {
+                i += c.len_utf8();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn only_the_kelvin_sign_folds_to_ascii() {
+        let folds: Vec<char> = ('\u{80}'..=char::MAX)
+            .filter(|c| {
+                let mut l = c.to_lowercase();
+                l.next().is_some_and(|l| l.is_ascii()) && l.next().is_none()
+            })
+            .collect();
+        assert_eq!(folds, ['\u{212A}']);
+        // Chars sharing the Kelvin sign's lead byte are not hits.
+        let text = "\u{201C}k\u{201D} \u{212A}elvin K";
+        assert_eq!(find_all(text, "k", false), vec![3..4, 8..11, 17..18]);
+        assert_eq!(find_all(text, "K", false), vec![17..18]);
+        assert_eq!(find_all(text, "K", true), vec![3..4, 17..18]);
+    }
+
+    /// Mostly few distinct chars, so patterns hit often: case pairs, chars
+    /// whose lowercase is ASCII, longer or absent, and shared lead bytes.
+    /// (A regex would merge the classes and pick evenly from all of Unicode.)
+    fn text(len: Range<usize>) -> impl Strategy<Value = String> {
+        let ascii: Vec<char> = "kKsSiIeE _.1".chars().collect();
+        let folding: Vec<char> = "\u{212A}\u{130}\u{131}\u{DF}\u{1E9E}\u{17F}\u{E9}\u{C9}\u{301}\u{201C}\u{2126}\u{65E5}\u{1F600}"
+            .chars()
+            .collect();
+        let c = prop_oneof![
+            4 => proptest::sample::select(ascii),
+            4 => proptest::sample::select(folding),
+            1 => any::<char>(),
+        ];
+        proptest::collection::vec(c, len).prop_map(String::from_iter)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        #[test]
+        fn find_all_matches_the_reference_scanner(
+            text in text(0..40),
+            pat in text(0..4),
+            // Or a pattern cut from the text itself.
+            cut in proptest::option::of((any::<proptest::sample::Index>(), 1usize..5)),
+            whole_word: bool,
+        ) {
+            let pat = match cut {
+                Some((at, n)) if !text.is_empty() => {
+                    let at = at.index(text.chars().count());
+                    text.chars().skip(at).take(n).collect()
+                }
+                _ => pat,
+            };
+            prop_assert_eq!(
+                find_all(&text, &pat, whole_word),
+                find_all_reference(&text, &pat, whole_word)
+            );
+        }
     }
 
     #[test]
