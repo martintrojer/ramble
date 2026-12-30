@@ -248,3 +248,37 @@ fn marksman_backlinks_position_skips_front_matter() {
     let line = src.lines().nth(pos.line as usize).unwrap();
     assert!(line.starts_with("# "), "position lands on {line:?}");
 }
+
+#[test]
+fn location_items_keeps_every_hit_of_a_repeated_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("b.md"), "# Bee\n").unwrap();
+    std::fs::write(root.join("empty.md"), "#\n").unwrap();
+    let loc = |f: &str, line: u32| {
+        let uri = ramble::lsp::canonical_uri(&root.join(f));
+        json!({"uri": uri.as_str(), "range": {"start": {"line": line, "character": 0},
+                                             "end": {"line": line, "character": 0}}})
+    };
+    let locs = json!([
+        loc("b.md", 0),
+        loc("gone.md", 1),
+        loc("b.md", 0),
+        loc("empty.md", 2),
+        loc("gone.md", 3),
+        loc("b.md", u32::MAX),
+    ]);
+    let got: Vec<(String, String)> = lsp_notebook::location_items(&locs, &root)
+        .into_iter()
+        .map(|i| (i.label, i.detail))
+        .collect();
+    let want = [
+        ("Bee", "b.md:1"),
+        ("gone", "gone.md:2"),
+        ("Bee", "b.md:1"),
+        ("", "empty.md:3"),
+        ("gone", "gone.md:4"),
+        ("Bee", "b.md:4294967296"),
+    ];
+    assert_eq!(got, want.map(|(l, d)| (l.to_string(), d.to_string())));
+}

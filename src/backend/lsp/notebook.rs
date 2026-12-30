@@ -2,6 +2,7 @@
 //! for zk's commands and backlinks `textDocument/references`, and the
 //! picker [`Item`]s from their replies (docs/design.md § Notebook operations).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lsp_types::Position;
@@ -115,16 +116,27 @@ pub fn references_params(path: &Path, pos: Position) -> Value {
 /// line = 1-based `range.start.line + 1`. Only the line is used, so the
 /// position encoding does not matter here.
 pub fn location_items(v: &Value, root: &Path) -> Vec<Item> {
+    // A note usually appears many times: resolve each URI and read each file
+    // once per reply.
+    let mut paths: HashMap<&str, Option<PathBuf>> = HashMap::new();
+    let mut notes: HashMap<PathBuf, (String, String)> = HashMap::new();
     v.as_array()
         .into_iter()
         .flatten()
         .filter_map(|loc| {
-            let uri = loc["uri"].as_str()?.parse().ok()?;
-            let path = uri_to_path(&uri)?;
+            let uri = loc["uri"].as_str()?;
+            let path = paths
+                .entry(uri)
+                .or_insert_with(|| uri.parse().ok().and_then(|u| uri_to_path(&u)))
+                .clone()?;
             let line = loc["range"]["start"]["line"].as_u64()? as usize + 1;
+            let (label, rel) = notes.entry(path.clone()).or_insert_with(|| {
+                let label = first_heading(&path).unwrap_or_else(|| stem(&path));
+                (label, relative(&path, root))
+            });
             Some(Item {
-                label: first_heading(&path).unwrap_or_else(|| stem(&path)),
-                detail: format!("{}:{line}", relative(&path, root)),
+                label: label.clone(),
+                detail: format!("{rel}:{line}"),
                 path: Some(path),
                 line: Some(line),
                 link: None,

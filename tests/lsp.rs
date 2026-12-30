@@ -8,8 +8,8 @@ use std::time::Duration;
 use lsp_types::Position;
 use proptest::prelude::*;
 use ramble::lsp::{
-    Client, Encoding, Kind, LspEvent, ServerSpec, byte_to_position, canonical_uri, from_byte,
-    position_to_byte, select_server, to_byte, uri_to_path,
+    Client, Encoding, Kind, LineIndex, LspEvent, ServerSpec, byte_to_position, canonical_uri,
+    from_byte, position_to_byte, select_server, to_byte, uri_to_path,
 };
 use serde_json::{Value, json};
 
@@ -98,6 +98,25 @@ fn position_to_byte_lines() {
     assert_eq!(byte_to_position(src, 10, Utf32), p(1, 1));
     assert_eq!(byte_to_position(src, src.len(), Utf16), p(3, 4));
     assert_eq!(byte_to_position(src, 3, Utf16), p(0, 1)); // inside 😀
+}
+
+#[test]
+fn line_index_matches_position_to_byte() {
+    for src in ["", "\n", "a", "a\n", "a\r\nb\r\n", "a\rb", "é😀x\n\n𝄞"] {
+        let lines = LineIndex::new(src);
+        for line in [0, 1, 2, 3, 4, u32::MAX] {
+            for character in [0, 1, 2, 3, 4, 5, 99, u32::MAX] {
+                for enc in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+                    let pos = Position::new(line, character);
+                    assert_eq!(
+                        lines.position_to_byte(src, pos, enc),
+                        position_to_byte(src, pos, enc),
+                        "{src:?} {pos:?} {enc:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn text() -> impl Strategy<Value = String> {

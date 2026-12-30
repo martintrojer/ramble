@@ -247,3 +247,55 @@ fn did_close_reuses_the_did_open_uri_after_the_symlink_is_deleted() {
         ]
     );
 }
+
+/// The id of the first `method` request fake-lsp logged.
+fn wait_request_id(log: &Path, method: &str) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let id = std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|m| m["method"] == method)
+            .and_then(|m| m["id"].as_u64());
+        if let Some(id) = id {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "no {method} request");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn document_links_pick_the_first_link_and_the_last_valid_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join(".fake"), "").unwrap();
+    let a = root.join("a.md");
+    std::fs::write(&a, "[a](a.md)[b](b.md) [c](c.md)\n").unwrap();
+    let (mut app, log) = start(&root, &a);
+    let id = wait_request_id(&log, "textDocument/documentLink");
+    let link = |from: u32, to: u32, target: &str| {
+        json!({"range": {"start": {"line": 0, "character": from},
+                         "end": {"line": 0, "character": to}}, "target": target})
+    };
+    let x = uri(&root.join("x.md"));
+    let y = uri(&root.join("y.md"));
+    let result = json!([
+        // Spans links 0 and 1: the first one gets it.
+        link(1, 12, &y),
+        link(1, 2, &x),
+        link(1, 2, "https://example.com/"),
+        link(20, 21, &x),
+        link(20, 21, "::bad"),
+    ]);
+    app.lsp_event(ramble::lsp::LspEvent::Response {
+        server: format!("generic@{}", root.display()),
+        id,
+        tag: ramble::app::lsp_tag(app.page_id(), app.lsp_version().unwrap()),
+        result: Ok(result),
+    });
+    assert_eq!(app.link_target(0), Some(root.join("x.md").as_path()));
+    assert_eq!(app.link_target(1), None);
+    assert_eq!(app.link_target(2), Some(root.join("x.md").as_path()));
+}

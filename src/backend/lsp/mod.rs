@@ -32,7 +32,7 @@ use lsp_types::{Diagnostic, ServerCapabilities, Uri};
 use serde_json::{Value, json};
 
 pub use framing::{read_message, write_message};
-pub use position::{Encoding, byte_to_position, from_byte, position_to_byte, to_byte};
+pub use position::{Encoding, LineIndex, byte_to_position, from_byte, position_to_byte, to_byte};
 pub use uri::{canonical_uri, uri_to_path};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
