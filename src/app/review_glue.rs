@@ -3,8 +3,11 @@
 //! and mapped to rendered rows for the gutter, the file tree, the status
 //! line and `]r` / `[r`. Capture and the prompt live in `comment`.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use debrief_review::{Comment, Review};
@@ -55,15 +58,25 @@ impl Markers {
         self.files.is_empty()
     }
 
-    /// Marks for `path` (canonicalised first).
+    /// Marks for `path` (canonicalised first). No syscall with no marks.
     pub fn get(&self, path: &Path) -> Option<&FileMarks> {
+        if self.is_empty() {
+            return None;
+        }
         self.files.get(&canonical(path))
     }
 
     /// Whether any marked file lies under the folder `dir`.
     pub fn under(&self, dir: &Path) -> bool {
-        let dir = canonical(dir);
-        self.files.keys().any(|f| f.starts_with(&dir) && *f != dir)
+        !self.is_empty() && self.under_canonical(&canonical(dir))
+    }
+
+    /// Paths order by component, so anything under `dir` sorts right
+    /// after it (before `dir-bar` or `dir.md`): the next key decides.
+    fn under_canonical(&self, dir: &Path) -> bool {
+        let after = (Bound::Excluded(dir), Bound::Unbounded);
+        let next = self.files.range::<Path, _>(after).next();
+        next.is_some_and(|(f, _)| f.starts_with(dir))
     }
 }
 
@@ -87,6 +100,9 @@ pub(super) fn short_commit(commit: &str) -> String {
     commit.chars().take(8).collect()
 }
 
+/// Rendered rows by 1-based inclusive source line range.
+type LineRows = HashMap<(usize, usize), Rc<[usize]>>;
+
 #[derive(Debug, Default)]
 pub(super) struct ReviewState {
     /// Cache dir override (tests); else `debrief_review::cache_dir()`.
@@ -99,6 +115,10 @@ pub(super) struct ReviewState {
     polled_at: Option<Instant>,
     /// Columns reserved for the gutter in the current layout (0 or 1).
     pub(super) gutter: u16,
+    /// [`App::rows_for_lines`] results for the current layout, by line
+    /// range. `rebuild_rows` clears it (the rows moved), and so does
+    /// `set_review_markers` (ranges of removed comments are dropped).
+    pub(super) line_rows: RefCell<LineRows>,
 }
 
 impl ReviewState {
@@ -251,6 +271,7 @@ impl App {
     /// Show `markers` (the batch's, or injected by layout tests) and re-lay
     /// out the gutter and the tree. The next batch change replaces them.
     pub fn set_review_markers(&mut self, markers: Markers) {
+        self.review.line_rows.get_mut().clear();
         if markers == self.review.markers {
             return self.review_relayout();
         }
@@ -289,10 +310,16 @@ impl App {
     /// Tree decoration for `path`: the marker and, for a file, its comment
     /// count; a folder holding marked files gets the marker alone.
     pub fn file_marker(&self, path: &Path) -> Option<(char, Option<usize>)> {
-        if let Some(m) = self.review.markers.get(path) {
+        let markers = &self.review.markers;
+        if markers.is_empty() {
+            return None;
+        }
+        let canon = canonical(path);
+        if let Some(m) = markers.files.get(&canon) {
             return Some((MARKER, Some(m.count)));
         }
-        (path.is_dir() && self.review.markers.under(path)).then_some((MARKER, None))
+        // `is_dir` first: an unmarked file never searches the marks.
+        (path.is_dir() && markers.under_canonical(&canon)).then_some((MARKER, None))
     }
 
     /// Whether rendered `row` stands for source: drawn text, or a source
@@ -307,7 +334,7 @@ impl App {
 
     /// Rendered rows showing each line comment of the current file, in
     /// comment order; each list is sorted (see [`App::rows_for_lines`]).
-    fn review_rows(&self) -> Vec<Vec<usize>> {
+    fn review_rows(&self) -> Vec<Rc<[usize]>> {
         let Some(m) = self.current_marks() else {
             return Vec::new();
         };
@@ -321,7 +348,20 @@ impl App {
     /// segments). A range that reaches no row falls back to the last such
     /// row at or before its start line. Lines past the end of the file
     /// count as the last line; separator rows are never included.
-    pub(super) fn rows_for_lines(&self, (s, e): (usize, usize)) -> Vec<usize> {
+    /// Computed once per range and layout.
+    pub(super) fn rows_for_lines(&self, lines: (usize, usize)) -> Rc<[usize]> {
+        if let Some(rows) = self.review.line_rows.borrow().get(&lines) {
+            return rows.clone();
+        }
+        let rows: Rc<[usize]> = self.map_lines(lines).into();
+        self.review
+            .line_rows
+            .borrow_mut()
+            .insert(lines, rows.clone());
+        rows
+    }
+
+    fn map_lines(&self, (s, e): (usize, usize)) -> Vec<usize> {
         let Some(p) = &self.page else {
             return Vec::new();
         };
@@ -426,7 +466,11 @@ impl App {
 
     /// Every rendered row the gutter marks, sorted.
     pub fn review_marked_rows(&self) -> Vec<usize> {
-        let mut rows: Vec<usize> = self.review_rows().concat();
+        let mut rows: Vec<usize> = self
+            .review_rows()
+            .iter()
+            .flat_map(|r| r.iter().copied())
+            .collect();
         rows.sort_unstable();
         rows.dedup();
         rows
@@ -574,16 +618,24 @@ impl App {
     /// time (nothing is known to be safe to drop). `:q!` and `C-c` quit
     /// without asking.
     pub(super) fn quit_checked(&mut self) {
+        let mut changed = false;
         let n = match &mut self.review.store {
             None => 0,
             Some(store) => match store.reload() {
-                Ok(_) => store.comments().len(),
+                Ok(c) => {
+                    changed = c;
+                    store.comments().len()
+                }
                 Err(e) => {
                     return self
                         .set_status(format!("Review batch unreadable ({e}); :q! quits anyway"));
                 }
             },
         };
+        // The tick won't see this change again.
+        if changed {
+            self.review_refresh_markers();
+        }
         if n == 0 {
             self.quit = true;
             return;
@@ -607,9 +659,15 @@ impl App {
         let Some(store) = &mut self.review.store else {
             return;
         };
-        if let Err(e) = store.reload() {
-            return self.set_status(format!("Review not sent: {e}"));
+        match store.reload() {
+            Err(e) => return self.set_status(format!("Review not sent: {e}")),
+            // The tick won't see this change again, even if sending fails.
+            Ok(true) => self.review_refresh_markers(),
+            Ok(false) => {}
         }
+        let Some(store) = &mut self.review.store else {
+            return;
+        };
         let ids: Vec<u64> = store.comments().iter().map(|c| c.id).collect();
         if ids.is_empty() {
             self.set_status(NOTHING_TO_SEND);
@@ -665,5 +723,67 @@ impl App {
         self.set_status(msg);
         self.review_refresh_markers();
         self.review_picker_refresh();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{MdrootsOptions, StartOptions, StartTarget};
+    use crate::config::Config;
+
+    fn markers(paths: &[&str], lines: &[(usize, usize)]) -> Markers {
+        let marks = FileMarks {
+            count: lines.len(),
+            lines: lines.to_vec(),
+        };
+        let files = paths
+            .iter()
+            .map(|p| (canonical(Path::new(p)), marks.clone()));
+        Markers {
+            files: files.collect(),
+        }
+    }
+
+    #[test]
+    fn under_sees_only_strict_path_descendants() {
+        let dir = Path::new("/nx/a/foo");
+        let siblings = ["/nx/a/foo-bar", "/nx/a/foo.md", "/nx/a/foo"];
+        let mut m = markers(&siblings, &[(1, 1)]);
+        assert!(!m.under(dir), "itself and similar names are not under it");
+        m.files
+            .extend(markers(&["/nx/a/foo/x.md"], &[(1, 1)]).files);
+        assert!(m.under(dir));
+        assert!(m.under(Path::new("/nx/a")));
+        assert!(!m.under(Path::new("/nx/a/foo/x.md")));
+        assert!(!m.under(Path::new("/nx/a/other.md")), "unmarked file");
+        assert!(m.get(Path::new("/nx/a/other.md")).is_none());
+    }
+
+    #[test]
+    fn removed_comment_ranges_leave_the_cache_without_a_relayout() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("doc.md");
+        std::fs::write(&doc, "one\n\ntwo\n").unwrap();
+        let mut app = App::new(
+            StartOptions {
+                target: StartTarget::File(doc.clone()),
+                tree_root: dir.path().to_path_buf(),
+                config: Config::default(),
+                review_cache: Some(dir.path().join("cache")),
+                mdroots: MdrootsOptions::memory(),
+            },
+            (80, 24),
+        )
+        .unwrap();
+        let doc = doc.to_str().unwrap();
+        app.set_review_markers(markers(&[doc], &[(1, 1), (3, 3)]));
+        app.review_marked_rows();
+        assert!(app.review.line_rows.borrow().contains_key(&(3, 3)));
+
+        let gutter = app.review_gutter();
+        app.set_review_markers(markers(&[doc], &[(1, 1)]));
+        assert_eq!(app.review_gutter(), gutter, "no gutter re-layout");
+        assert!(app.review.line_rows.borrow().is_empty());
     }
 }
