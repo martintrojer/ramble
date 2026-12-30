@@ -90,12 +90,7 @@ impl App {
     fn follow_land(&mut self, line: usize) {
         self.unfold_to_line(line);
         let Some(p) = &self.page else { return };
-        let row = p
-            .rendered
-            .source_lines
-            .iter()
-            .position(|&l| l >= line)
-            .unwrap_or(usize::MAX);
+        let row = p.rendered.source_lines.partition_point(|&l| l < line);
         self.goto_row(row);
         let vh = self.viewport_height();
         let row = self.cursor.row;

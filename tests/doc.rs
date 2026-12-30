@@ -838,6 +838,31 @@ fn explicit_heading_ids_are_slugs_and_text_slugs_avoid_them() {
     assert_eq!(slugs, ["a", "a-1", "a-2", "a-1-1", "b", "b-1"]);
 }
 
+#[test]
+fn duplicate_heading_slugs_probe_past_taken_suffixes_per_base() {
+    for ids in [
+        "",
+        "# Explicit {#a-4}\n# Repeat {#a-4}\n# Verbatim {#A-1}\n# Earlier {#a}\n",
+    ] {
+        let doc = parse(format!(
+            "# A-2\n# A\n# A\n# A\n# A-1\n# !\n# ?\n# .\n{ids}# A\n"
+        ));
+        let mut expected = vec!["a-2", "a", "a-1", "a-3", "a-1-1", "", "-1", "-2"];
+        if ids.is_empty() {
+            expected.push("a-4");
+        } else {
+            expected.extend(["a-4", "a-4", "A-1", "a", "a-5"]);
+        }
+        assert_eq!(
+            doc.headings
+                .iter()
+                .map(|h| h.slug.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
 mod folding {
     use ramble::doc::{Block, parse};
 

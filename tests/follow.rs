@@ -38,9 +38,13 @@ fn opts(dir: &Path, target: StartTarget) -> StartOptions {
 }
 
 fn setup() -> (TempDir, PathBuf, App) {
+    setup_source(&source())
+}
+
+fn setup_source(source: &str) -> (TempDir, PathBuf, App) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("doc.md");
-    std::fs::write(&path, source()).unwrap();
+    std::fs::write(&path, source).unwrap();
     let app = App::new(
         opts(dir.path(), StartTarget::File(path.clone())),
         (40, ROWS),
@@ -94,6 +98,47 @@ fn a_line_past_the_end_lands_on_the_last_row() {
     app.follow_event(&path, 10_000, later());
     let last = app.page().unwrap().rendered.lines.len() - 1;
     assert_eq!(app.cursor().row, last);
+}
+
+#[test]
+fn following_opens_front_matter_only_for_a_line_inside_it() {
+    let source = format!(
+        "---\ntitle: Note\n---\n\n{}last paragraph\n",
+        "body\n\n".repeat(500)
+    );
+    let (_d, path, mut app) = setup_source(&source);
+    assert!(app.page().unwrap().folds.fm_folded);
+
+    app.follow_event(&path, 1005, later());
+    assert_eq!(cursor_text(&app), "last paragraph");
+    assert!(app.page().unwrap().folds.fm_folded);
+
+    app.follow_event(&path, 2, later());
+    assert!(!app.page().unwrap().folds.fm_folded);
+    assert!(cursor_text(&app).contains("Note"));
+}
+
+#[test]
+fn a_blank_line_before_wrapped_text_lands_on_its_first_row() {
+    let (_d, path, mut app) = setup_source(
+        "first paragraph\n\nwrapped start followed by enough words to span several rendered rows\n",
+    );
+    app.follow_event(&path, 2, later());
+    let row = app.cursor().row;
+    assert!(cursor_text(&app).starts_with("wrapped start"));
+    assert_eq!(app.cursor().col, 0);
+    let lines = &app.page().unwrap().rendered.source_lines;
+    assert_eq!(lines[row..row + 2], [3, 3]);
+
+    app.follow_event(&path, 3, later());
+    assert_eq!(app.cursor().row, row);
+
+    app.follow_event(&path, usize::MAX, later());
+    assert!(app.cursor().row > row);
+    assert_eq!(
+        app.cursor().row,
+        app.page().unwrap().rendered.lines.len() - 1
+    );
 }
 
 #[test]

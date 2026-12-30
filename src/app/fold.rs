@@ -362,19 +362,33 @@ impl App {
 
     /// [`App::unfold_to_byte`] for the start of 1-based source `line`.
     pub fn unfold_to_line(&mut self, line: usize) -> bool {
-        let Some(p) = &self.page else { return false };
-        let byte = line_start_byte(&p.doc.source, line);
+        let Some(p) = self.page.as_ref().filter(|p| !p.raw) else {
+            return false;
+        };
+        let src = p.doc.source.as_str();
+        let scan = if p.folds.headings.is_empty() {
+            let Some(fm) = p.doc.front_matter.as_ref().filter(|_| p.folds.fm_folded) else {
+                return false;
+            };
+            // Only front matter can hide this line. If the prefix has no
+            // such line start, the rest of the file is outside the fold.
+            &src[..fm.end]
+        } else {
+            src
+        };
+        let byte = find_line_start(scan, line).unwrap_or_else(|| src.len().saturating_sub(1));
         self.unfold_to_byte(byte)
     }
 }
 
 pub(super) fn line_start_byte(src: &str, line: usize) -> usize {
+    find_line_start(src, line).unwrap_or_else(|| src.len().saturating_sub(1))
+}
+
+fn find_line_start(src: &str, line: usize) -> Option<usize> {
     match line {
-        0 | 1 => 0,
-        _ => src
-            .match_indices('\n')
-            .nth(line - 2)
-            .map_or(src.len().saturating_sub(1), |(i, _)| i + 1),
+        0 | 1 => Some(0),
+        _ => src.match_indices('\n').nth(line - 2).map(|(i, _)| i + 1),
     }
 }
 
