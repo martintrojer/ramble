@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use ramble::app::{App, AppEvent, FileWatcher, FsEvent, StartOptions, StartTarget, content_hash};
+use ramble::app::{
+    App, AppEvent, DELETED_BANNER, FileWatcher, FsEvent, StartOptions, StartTarget, content_hash,
+};
 use ramble::config::Config;
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -206,4 +208,62 @@ fn opening_another_page_retargets_the_watcher() {
     );
     app.event(ev);
     assert!(app.page().unwrap().doc.source.contains("after"));
+}
+
+/// An app on `a.md` holding `text`.
+fn app_with(text: &str) -> (tempfile::TempDir, PathBuf, App) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, text).unwrap();
+    let app = App::new(
+        StartOptions {
+            target: StartTarget::File(file.clone()),
+            tree_root: dir.path().to_path_buf(),
+            config: no_lsp(),
+            review_cache: None,
+            mdroots: ramble::app::MdrootsOptions::memory(),
+        },
+        (40, 10),
+    )
+    .unwrap();
+    (dir, file, app)
+}
+
+#[test]
+fn a_recreated_file_with_the_same_bytes_clears_the_banner_without_reloading() {
+    let (_dir, file, mut app) = app_with("A\n");
+    let visit = app.page_id();
+    std::fs::remove_file(&file).unwrap();
+    app.event(AppEvent::FsWatch(file.clone(), FsEvent::Removed));
+    assert_eq!(app.banner(), Some(DELETED_BANNER));
+    std::fs::write(&file, "A\n").unwrap();
+    app.event(AppEvent::FsWatch(file.clone(), FsEvent::Changed));
+    assert_eq!(app.banner(), None);
+    assert_eq!(app.page_id(), visit, "same bytes: no reload");
+    // An explicit refresh still reloads.
+    app.refresh();
+    assert_ne!(app.page_id(), visit);
+}
+
+#[test]
+fn an_a_b_a_change_reseeds_the_watcher_without_reloading() {
+    // The watcher saw B, but the file is A again when the event is handled.
+    // Its baseline must go back to A, or a later B would look unchanged.
+    let (_dir, file, mut app) = app_with("A\n");
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    app.set_sender(tx);
+    app.start_watcher().unwrap();
+    let visit = app.page_id();
+    std::fs::write(&file, "B\n").unwrap();
+    let ev = rx.recv_timeout(WAIT).expect("B reported");
+    std::fs::write(&file, "A\n").unwrap();
+    app.event(ev);
+    assert_eq!(app.page_id(), visit, "same bytes: no reload");
+    // Written before the debounce can report the A, so only a re-seeded
+    // baseline lets this B through.
+    std::fs::write(&file, "B\n").unwrap();
+    let ev = rx.recv_timeout(WAIT).expect("second B reported");
+    app.event(ev);
+    assert_ne!(app.page_id(), visit);
+    assert!(app.page().unwrap().doc.source.starts_with('B'));
 }

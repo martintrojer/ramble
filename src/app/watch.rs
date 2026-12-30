@@ -233,11 +233,27 @@ impl App {
                     .launch_reloaded_at
                     .is_some_and(|t| t.elapsed() < LAUNCH_QUIET);
                 if !quiet {
-                    self.reload();
+                    self.reload_changed(&current);
                 }
             }
             FsEvent::Removed => self.banner = Some(DELETED_BANNER.into()),
         }
+    }
+
+    /// Reload after a watcher Changed, unless the file holds the bytes the
+    /// page was built from: then only drop the banner and re-seed the
+    /// watcher, which may have last seen other bytes (A → B → A).
+    fn reload_changed(&mut self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else {
+            self.banner = Some(DELETED_BANNER.into());
+            return;
+        };
+        if self.loaded_hash == Some(content_hash(&bytes)) {
+            self.banner = None;
+            self.retarget_watch();
+            return;
+        }
+        self.reload_from(path, &bytes);
     }
 
     /// Banner over the content (e.g. the file was deleted).
@@ -256,6 +272,11 @@ impl App {
             self.banner = Some(DELETED_BANNER.into());
             return;
         };
+        self.reload_from(&path, &bytes);
+    }
+
+    /// [`App::reload`] with the file's `bytes` already read.
+    fn reload_from(&mut self, path: &Path, bytes: &[u8]) {
         let anchor = self.cursor_anchor();
         let fold_byte = self.fold_cursor_byte();
         let (scroll, status, raw) = (self.scroll, self.status.clone(), self.raw());
@@ -264,7 +285,7 @@ impl App {
             .as_ref()
             .map(|p| (p.folds.fm_folded, super::fold::fold_keys(&p.doc, &p.folds)));
         let view = self.tree().map(Tree::view);
-        if !self.open_bytes(&path, &bytes) {
+        if !self.open_bytes(path, bytes) {
             return;
         }
         // open_bytes reveals the file in the tree, expanding its ancestors

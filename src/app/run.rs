@@ -1,5 +1,6 @@
 //! The terminal and the event loop.
 
+use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -155,7 +156,7 @@ fn event_loop(
                 _ => {}
             }
         }
-        while let Ok(ev) = rx.try_recv() {
+        for ev in coalesce_fs_events(rx.try_iter().collect()) {
             app.event(ev);
         }
         app.pump_lsp(Duration::ZERO);
@@ -164,6 +165,26 @@ fn event_loop(
         write_terminal_output(app, &mut std::io::stdout())?;
     }
     Ok(())
+}
+
+/// Within each run of consecutive [`AppEvent::FsWatch`] events, keep only
+/// the last one per path, so a save storm reloads once. No event moves
+/// across another kind: a `Follow` can change which page is current.
+fn coalesce_fs_events(events: Vec<AppEvent>) -> Vec<AppEvent> {
+    let mut seen = HashSet::new();
+    let mut kept: Vec<AppEvent> = events
+        .into_iter()
+        .rev()
+        .filter(|ev| match ev {
+            AppEvent::FsWatch(path, _) => seen.insert(path.clone()),
+            _ => {
+                seen.clear();
+                true
+            }
+        })
+        .collect();
+    kept.reverse();
+    kept
 }
 
 /// Write the bytes the app queued for the terminal (OSC 52) to `out`.
@@ -198,7 +219,7 @@ pub fn suspend_and_run<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{StartOptions, StartTarget};
+    use crate::app::{FsEvent, StartOptions, StartTarget};
 
     #[test]
     fn mouse_capture_follows_the_config_and_paste_is_always_bracketed() {
@@ -222,6 +243,48 @@ mod tests {
             title_change(Some("ramble"), "ramble — a.md"),
             Some("ramble — a.md")
         );
+    }
+
+    /// `(file, removed)` for FsWatch, `None` for anything else.
+    fn shape(events: &[AppEvent]) -> Vec<Option<(&str, bool)>> {
+        events
+            .iter()
+            .map(|ev| match ev {
+                AppEvent::FsWatch(p, e) => Some((p.to_str().unwrap(), *e == FsEvent::Removed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queued_fs_events_coalesce_per_path_but_not_across_other_events() {
+        let changed = |p: &str| AppEvent::FsWatch(p.into(), FsEvent::Changed);
+        let removed = |p: &str| AppEvent::FsWatch(p.into(), FsEvent::Removed);
+        let follow = AppEvent::Follow("b".into(), 1, Instant::now());
+        let out = coalesce_fs_events(vec![
+            changed("a"),
+            changed("b"),
+            removed("a"),
+            changed("b"),
+            follow,
+            removed("a"),
+            changed("a"),
+            AppEvent::Resize(1, 1),
+            changed("a"),
+            removed("a"),
+        ]);
+        assert_eq!(
+            shape(&out),
+            [
+                Some(("a", true)),
+                Some(("b", false)),
+                None,
+                Some(("a", false)),
+                None,
+                Some(("a", true)),
+            ]
+        );
+        assert!(matches!(out[2], AppEvent::Follow(..)));
     }
 
     #[test]

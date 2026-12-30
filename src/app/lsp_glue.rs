@@ -719,6 +719,11 @@ impl App {
         self.lsp.broken = broken;
     }
 
+    #[cfg(test)]
+    pub(super) fn link_anchor(&self, i: usize) -> Option<&str> {
+        self.lsp.anchors.get(&i).map(String::as_str)
+    }
+
     pub fn link_target(&self, i: usize) -> Option<&Path> {
         self.lsp.targets.get(&i).map(PathBuf::as_path)
     }

@@ -125,9 +125,16 @@ pub fn walk_notes(root: &Path) -> Vec<Item> {
         .take(WALK_LIMIT)
         .map(|e| {
             let path = e.into_path();
+            // The walk follows no symlinks below `root`, so its paths are
+            // already relative to it; `relative` would canonicalize both
+            // per file.
+            let detail = match path.strip_prefix(root) {
+                Ok(rel) => rel.display().to_string(),
+                Err(_) => relative(&path, root),
+            };
             Item {
                 label: stem(&path),
-                detail: relative(&path, root),
+                detail,
                 path: Some(path),
                 ..Item::default()
             }

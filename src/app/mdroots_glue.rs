@@ -840,13 +840,15 @@ impl App {
         let mut targets = HashMap::new();
         let mut anchors = HashMap::new();
         let mut broken = BTreeSet::new();
+        // The first page link of each range.
+        let mut by_range = HashMap::new();
+        for (i, l) in page.doc.links.iter().enumerate() {
+            if l.kind != LinkKind::CodePath {
+                by_range.entry((l.range.start, l.range.end)).or_insert(i);
+            }
+        }
         for dl in links {
-            let Some(i) = page
-                .doc
-                .links
-                .iter()
-                .position(|l| l.kind != LinkKind::CodePath && l.range == dl.range)
-            else {
+            let Some(&i) = by_range.get(&(dl.range.start, dl.range.end)) else {
                 continue;
             };
             if let Some(t) = &dl.target {
@@ -927,6 +929,32 @@ mod tests {
         )
         .unwrap();
         ws.document_links(&dir.join("a.md")).unwrap()
+    }
+
+    #[test]
+    fn duplicate_ranges_map_to_the_first_page_link_and_apply_in_reply_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path(), "# A\n\n[b](b)\n");
+        let page = app.page.as_mut().unwrap();
+        let mut again = page.doc.links[0].clone();
+        again.dest = "other".into();
+        page.doc.links.push(again);
+        let first = real_links(dir.path()).remove(0);
+        let mut retarget = first.clone();
+        retarget.target = Some(dir.path().join("c.md"));
+        retarget.anchor = Some("h".into());
+        let mut bare = first.clone();
+        bare.target = None;
+        bare.anchor = None;
+        bare.status = LinkStatus::Broken;
+        let reply = [first, retarget, bare];
+        app.apply_doc_links(&reply, true);
+        assert_eq!(app.link_target(0), Some(dir.path().join("c.md").as_path()));
+        assert_eq!(app.link_anchor(0), Some("h"));
+        assert_eq!(app.link_target(1), None);
+        assert_eq!(app.broken_links().iter().collect::<Vec<_>>(), [&0]);
+        app.apply_doc_links(&reply, false);
+        assert!(app.broken_links().is_empty());
     }
 
     #[test]

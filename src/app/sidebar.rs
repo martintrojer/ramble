@@ -261,11 +261,7 @@ fn canonical(p: &Path) -> PathBuf {
 
 /// Folders first, then by name, case-insensitively.
 fn sort_nodes(nodes: &mut [Node]) {
-    nodes.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    nodes.sort_by_cached_key(|n| (!n.is_dir, n.name.to_lowercase()));
 }
 
 fn matches(name: &str, filter: Option<&str>) -> bool {
@@ -358,7 +354,11 @@ impl Tree {
             .map(|e| Node {
                 path: e.path().to_path_buf(),
                 name: e.file_name().to_string_lossy().into_owned(),
-                is_dir: e.path().is_dir(),
+                // Only a symlink needs a stat to see what it points to.
+                is_dir: match e.file_type() {
+                    Some(t) if !t.is_symlink() => t.is_dir(),
+                    _ => e.path().is_dir(),
+                },
             })
             .collect();
         sort_nodes(&mut nodes);
