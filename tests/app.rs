@@ -2397,6 +2397,37 @@ fn zk_backlinks_land_once_the_document_link_reply_arrives() {
 }
 
 #[test]
+fn zk_backlinks_use_document_link_targets_by_index_for_duplicate_destinations() {
+    let long = long_note("[x](alias) [y](alias) [z](alias)");
+    let (dir, mut app, _log) = kind_app(
+        ServerKind::Zk,
+        "# A\n",
+        &[("long.md", &long), ("other.md", "# Other\n")],
+        |root| {
+            json!([zk_init(), {"expect": "workspace/executeCommand", "reply": {}},
+                   long_md_at_line_3(root),
+                   {"expect": "textDocument/documentLink",
+                    "reply": [doc_link(82, 0..10, &root.join("other.md")),
+                              doc_link(82, 11..21, &root.join("a.md")),
+                              doc_link(82, 22..32, &root.join("a.md"))]}])
+        },
+    );
+    let root = dir.path().canonicalize().unwrap();
+    running(&mut app);
+    keys(&mut app, "grr");
+    pump_until(&mut app, "backlinks", |a| !picker_labels(a).is_empty());
+    send(&mut app, key(KeyCode::Enter));
+    assert_eq!(page_path(&app), root.join("long.md"));
+    assert_eq!(row_text(&app, app.cursor().row), "para 0");
+    pump_until(&mut app, "documentLink applied", |a| {
+        a.link_target(2).is_some()
+    });
+    assert_eq!(app.link_target(0), Some(root.join("other.md").as_path()));
+    assert_eq!(app.link_target(1), Some(root.join("a.md").as_path()));
+    assert_eq!(app.link_under_cursor(), Some(1));
+}
+
+#[test]
 fn zk_backlinks_do_not_jump_once_the_cursor_moved() {
     // As above, but the user moves before the documentLink reply (held
     // 300 ms) arrives: the cursor stays put.
