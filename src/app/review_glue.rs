@@ -3,7 +3,7 @@
 //! and mapped to rendered rows for the gutter, the file tree, the status
 //! line and `]r` / `[r`. Capture and the prompt live in `comment`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use debrief_review::{Comment, Review};
 
 use super::App;
+use super::sidebar::TreeItem;
 
 /// Status when `]r` / `[r` finds nothing at all.
 pub const NO_REVIEW: &str = "No review comments";
@@ -78,6 +79,17 @@ impl Markers {
         let next = self.files.range::<Path, _>(after).next();
         next.is_some_and(|(f, _)| f.starts_with(dir))
     }
+
+    fn marker_at(
+        &self,
+        path: &Path,
+        is_dir: impl FnOnce() -> bool,
+    ) -> Option<(char, Option<usize>)> {
+        if let Some(m) = self.files.get(path) {
+            return Some((MARKER, Some(m.count)));
+        }
+        (!self.is_empty() && is_dir() && self.under_canonical(path)).then_some((MARKER, None))
+    }
 }
 
 /// The canonical path (symlinks resolved), else the absolute path. Marker
@@ -115,6 +127,8 @@ pub(super) struct ReviewState {
     polled_at: Option<Instant>,
     /// Columns reserved for the gutter in the current layout (0 or 1).
     pub(super) gutter: u16,
+    /// Source line starts for the current document, shared by all layouts.
+    source_line_starts: OnceCell<Vec<usize>>,
     /// [`App::rows_for_lines`] results for the current layout, by line
     /// range. `rebuild_rows` clears it (the rows moved), and so does
     /// `set_review_markers` (ranges of removed comments are dropped).
@@ -166,10 +180,16 @@ impl App {
             return Vec::new();
         };
         let here = canonical(path);
+        let mut matches_here = HashMap::new();
         store
             .comments()
             .iter()
-            .filter(|c| c.rev.is_none() && canonical(&store.root().join(&c.path)) == here)
+            .filter(|c| c.rev.is_none())
+            .filter(|c| {
+                *matches_here
+                    .entry(c.path.as_str())
+                    .or_insert_with(|| canonical(&store.root().join(&c.path)) == here)
+            })
             .collect()
     }
 
@@ -198,6 +218,7 @@ impl App {
     /// Called for every page shown: open the batch for its repo root (kept
     /// when the root is the same), then re-read it.
     pub(super) fn review_page_changed(&mut self) {
+        self.review.source_line_starts.take();
         let path = self.page.as_ref().and_then(|p| p.path.clone());
         match path.filter(|_| self.review_enabled()) {
             None => {
@@ -316,12 +337,15 @@ impl App {
         if markers.is_empty() {
             return None;
         }
-        let canon = canonical(path);
-        if let Some(m) = markers.files.get(&canon) {
-            return Some((MARKER, Some(m.count)));
+        markers.marker_at(&canonical(path), || path.is_dir())
+    }
+
+    pub(crate) fn tree_marker(&self, item: &TreeItem) -> Option<(char, Option<usize>)> {
+        if item.through_symlink {
+            self.file_marker(&item.path)
+        } else {
+            self.review.markers.marker_at(&item.path, || item.is_dir)
         }
-        // `is_dir` first: an unmarked file never searches the marks.
-        (path.is_dir() && markers.under_canonical(&canon)).then_some((MARKER, None))
     }
 
     /// Whether rendered `row` stands for source: drawn text, or a source
@@ -368,10 +392,12 @@ impl App {
             return Vec::new();
         };
         let src = p.doc.source.as_str();
-        let starts: Vec<usize> = std::iter::once(0)
-            .chain(src.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        let last = src.lines().count().max(1);
+        let starts = self.review.source_line_starts.get_or_init(|| {
+            std::iter::once(0)
+                .chain(src.match_indices('\n').map(|(i, _)| i + 1))
+                .collect()
+        });
+        let last = (starts.len() - usize::from(src.ends_with('\n'))).max(1);
         // Byte where 1-based `line` starts (the end of the source past it).
         let line_start = |line: usize| starts.get(line - 1).copied().unwrap_or(src.len());
         let lines = &p.rendered.source_lines;
@@ -382,34 +408,27 @@ impl App {
         let mut rows: Vec<usize> = p
             .rendered
             .srcmap
-            .spans_for(bytes)
+            .spans_for(bytes.clone())
             .iter()
             .map(|sp| sp.row)
             .collect();
-        rows.extend(
-            (0..lines.len())
-                .filter(|&r| (s..=e).contains(&lines[r]))
-                .filter(sourced),
-        );
+        let first = lines.partition_point(|&l| l < s);
+        let past = lines.partition_point(|&l| l <= e);
+        rows.extend((first..past).filter(sourced));
         // Lines inside a folded heading's body stand on that heading's
         // first row (nested folded headings have no rows and add none).
-        let (b0, b1) = (line_start(s), line_start(e + 1));
         for &h in &p.folds.headings {
             let hit = p
                 .doc
                 .section_body_range(h)
-                .is_some_and(|r| r.start < b1 && b0 < r.end);
+                .is_some_and(|r| r.start < bytes.end && bytes.start < r.end);
             if hit && let Some(r) = p.rendered.row_blocks.iter().position(|b| *b == Some(h)) {
                 rows.push(r);
             }
         }
         if rows.is_empty() {
-            rows.extend(
-                (0..lines.len())
-                    .rev()
-                    .filter(sourced)
-                    .find(|&r| lines[r] <= s),
-            );
+            let past = lines.partition_point(|&l| l <= s);
+            rows.extend((0..past).rev().find(sourced));
         }
         rows.sort_unstable();
         rows.dedup();

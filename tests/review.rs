@@ -602,6 +602,72 @@ fn comments_here_match_a_symlinked_file_alias_both_ways() {
     assert_eq!(app.review_comments_here().len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn review_rows_keep_folded_and_blank_line_comments_from_each_file_alias() {
+    let repo = Repo::new();
+    let doc = repo.write(
+        "doc.md",
+        "# Folded\n\nhidden\n\n# Visible\n\n```\nfirst\n\nlast\n```\n\nend\n",
+    );
+    let other = repo.write("other.md", "unrelated\n");
+    std::os::unix::fs::symlink(&doc, repo.root.join("alias.md")).unwrap();
+    std::os::unix::fs::symlink(&other, repo.root.join("elsewhere.md")).unwrap();
+    repo.add("doc.md", 3, 3);
+    repo.add("alias.md", 4, 4);
+    repo.add("alias.md", 8, 9);
+    repo.add("doc.md", 12, 12);
+    repo.add("doc.md", 900, 901);
+    repo.add("other.md", 3, 3);
+    repo.add("elsewhere.md", 9, 9);
+
+    let mut app = repo.app(StartTarget::File(doc), config(None));
+    keys(&mut app, "zc");
+    let here: Vec<_> = app
+        .review_comments_here()
+        .into_iter()
+        .map(|c| (c.path.as_str(), c.lines))
+        .collect();
+    assert_eq!(
+        here,
+        [
+            ("alias.md", (4, 4)),
+            ("alias.md", (8, 9)),
+            ("doc.md", (3, 3)),
+            ("doc.md", (12, 12)),
+            ("doc.md", (900, 901)),
+        ]
+    );
+
+    let folded = row_of(&app, "Folded");
+    let first = row_of(&app, "first");
+    let last = row_of(&app, "last");
+    let end = row_of(&app, "end");
+    assert_eq!(gutter_rows(&app), [folded, first, last - 1, last, end]);
+    for (row, lines) in [
+        (folded, vec![(4, 4), (3, 3)]),
+        (first, vec![(8, 9)]),
+        (last - 1, vec![(8, 9)]),
+        (last, vec![(12, 12)]),
+        (end, vec![(900, 901)]),
+    ] {
+        goto(&mut app, row);
+        let found: Vec<_> = app
+            .review_comments_at_cursor()
+            .iter()
+            .map(|c| c.lines)
+            .collect();
+        assert_eq!(found, lines);
+    }
+
+    let updated = repo.write(
+        "doc.md",
+        "This replacement paragraph starts the last line at a new byte offset.\n\nnew last\n",
+    );
+    app.open_file(&updated).unwrap();
+    assert_eq!(gutter_rows(&app), [row_of(&app, "new last")]);
+}
+
 #[test]
 fn a_tmp_path_resolves_through_its_canonical_form() {
     // On macOS /tmp is a symlink to /private/tmp.
