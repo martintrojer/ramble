@@ -2,10 +2,11 @@
 //! headings and links. No rendering.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use mdroots::syntax::{self as md, FrontmatterFormat, ParseOptions, markdown_options, slug};
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Parser, Tag, TagEnd};
@@ -475,70 +476,82 @@ pub fn from_bytes(bytes: &[u8]) -> Option<Document> {
 /// Walk the inline content of `inline` (a block's inline range) into
 /// segments in source order.
 pub fn inlines(doc: &Document, inline: Range<usize>) -> Vec<Inline> {
-    let mut out = Vec::new();
-    if inline.is_empty() {
-        return out;
-    }
-    with_inline_events(&doc.source, |events| {
-        let (mut strong, mut emphasis, mut strike) = (0u32, 0u32, 0u32);
-        let mut link_stack: Vec<Option<usize>> = Vec::new();
-        // Every event starting inside `inline` sits at or after this index
-        // (`max_start` is a prefix maximum, so it is sorted).
-        let first = events.partition_point(|e| e.max_start < inline.start);
-        for e in &events[first..] {
-            let range = e.range.clone();
-            if !matches!(e.ev, Ev::End(_)) && range.start >= inline.end {
-                break;
-            }
-            if range.start < inline.start || range.end > inline.end {
-                continue;
-            }
-            let style = InlineStyle {
-                strong: strong > 0,
-                emphasis: emphasis > 0,
-                strikethrough: strike > 0,
-                link: link_stack.last().copied().flatten(),
-            };
-            match &e.ev {
-                Ev::Start(Mark::Strong) => strong += 1,
-                Ev::End(Mark::Strong) => strong = strong.saturating_sub(1),
-                Ev::Start(Mark::Emphasis) => emphasis += 1,
-                Ev::End(Mark::Emphasis) => emphasis = emphasis.saturating_sub(1),
-                Ev::Start(Mark::Strike) => strike += 1,
-                Ev::End(Mark::Strike) => strike = strike.saturating_sub(1),
-                Ev::Start(Mark::Link) => link_stack.push(link_index(doc, &range)),
-                Ev::End(Mark::Link) => {
-                    link_stack.pop();
-                }
-                Ev::Text => push_lines(&mut out, &doc.source, range, |range| Inline::Text {
-                    range,
-                    style,
-                }),
-                Ev::Code => {
-                    let link = style.link.or_else(|| link_index(doc, &range));
-                    push_lines(
-                        &mut out,
-                        &doc.source,
-                        code_content(&doc.source, range),
-                        |range| Inline::Code { range, link },
-                    )
-                }
-                Ev::SoftBreak => out.push(Inline::SoftBreak),
-                Ev::HardBreak => out.push(Inline::HardBreak),
-                Ev::Math { tex, display } => out.push(math_inline(
-                    &doc.source,
-                    range,
-                    tex.clone(),
-                    *display,
-                    style.link,
-                )),
-                Ev::FootnoteRef(label) => out.push(Inline::FootnoteRef {
-                    label: label.clone(),
-                    range: range.start + 2..range.end - 1,
-                }),
-            }
+    inline_walker(doc)(inline)
+}
+
+/// Reuse the cached events after the first non-empty range in a layout.
+/// Borrowing the document keeps those byte ranges valid for the whole layout.
+pub(crate) fn inline_walker(doc: &Document) -> impl Fn(Range<usize>) -> Vec<Inline> + '_ {
+    let events = OnceCell::new();
+    move |inline| {
+        if inline.is_empty() {
+            return Vec::new();
         }
-    });
+        let events = events.get_or_init(|| cached_inline_events(&doc.source));
+        walk_inlines(doc, inline, events)
+    }
+}
+
+fn walk_inlines(doc: &Document, inline: Range<usize>, events: &[InlineEvent]) -> Vec<Inline> {
+    let mut out = Vec::new();
+    let (mut strong, mut emphasis, mut strike) = (0u32, 0u32, 0u32);
+    let mut link_stack: Vec<Option<usize>> = Vec::new();
+    // Every event starting inside `inline` sits at or after this index
+    // (`max_start` is a prefix maximum, so it is sorted).
+    let first = events.partition_point(|e| e.max_start < inline.start);
+    for e in &events[first..] {
+        let range = e.range.clone();
+        if !matches!(e.ev, Ev::End(_)) && range.start >= inline.end {
+            break;
+        }
+        if range.start < inline.start || range.end > inline.end {
+            continue;
+        }
+        let style = InlineStyle {
+            strong: strong > 0,
+            emphasis: emphasis > 0,
+            strikethrough: strike > 0,
+            link: link_stack.last().copied().flatten(),
+        };
+        match &e.ev {
+            Ev::Start(Mark::Strong) => strong += 1,
+            Ev::End(Mark::Strong) => strong = strong.saturating_sub(1),
+            Ev::Start(Mark::Emphasis) => emphasis += 1,
+            Ev::End(Mark::Emphasis) => emphasis = emphasis.saturating_sub(1),
+            Ev::Start(Mark::Strike) => strike += 1,
+            Ev::End(Mark::Strike) => strike = strike.saturating_sub(1),
+            Ev::Start(Mark::Link) => link_stack.push(link_index(doc, &range)),
+            Ev::End(Mark::Link) => {
+                link_stack.pop();
+            }
+            Ev::Text => push_lines(&mut out, &doc.source, range, |range| Inline::Text {
+                range,
+                style,
+            }),
+            Ev::Code => {
+                let link = style.link.or_else(|| link_index(doc, &range));
+                push_lines(
+                    &mut out,
+                    &doc.source,
+                    code_content(&doc.source, range),
+                    |range| Inline::Code { range, link },
+                )
+            }
+            Ev::SoftBreak => out.push(Inline::SoftBreak),
+            Ev::HardBreak => out.push(Inline::HardBreak),
+            Ev::Math { tex, display } => out.push(math_inline(
+                &doc.source,
+                range,
+                tex.clone(),
+                *display,
+                style.link,
+            )),
+            Ev::FootnoteRef(label) => out.push(Inline::FootnoteRef {
+                label: label.clone(),
+                range: range.start + 2..range.end - 1,
+            }),
+        }
+    }
     out
 }
 
@@ -572,24 +585,24 @@ struct InlineEvent {
 }
 
 thread_local! {
-    /// Inline events of the last source seen by [`inlines`]. A renderer
-    /// calls `inlines` once per block; caching avoids a full re-parse per
-    /// call (never parse a substring: reference links and container
-    /// prefixes need the whole document).
-    static INLINE_CACHE: RefCell<Option<(String, Vec<InlineEvent>)>> =
+    /// Inline events of the last source seen on this thread. Parse the whole
+    /// source so reference links and container prefixes resolve correctly.
+    static INLINE_CACHE: RefCell<Option<(String, Rc<Vec<InlineEvent>>)>> =
         const { RefCell::new(None) };
 }
 
-fn with_inline_events(src: &str, f: impl FnOnce(&[InlineEvent])) {
+fn cached_inline_events(src: &str) -> Rc<Vec<InlineEvent>> {
     INLINE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if !matches!(&*cache, Some((s, _)) if s == src) {
-            *cache = Some((src.to_owned(), inline_events(src)));
+        if let Some((cached_src, events)) = &*cache
+            && cached_src == src
+        {
+            return Rc::clone(events);
         }
-        if let Some((_, events)) = &*cache {
-            f(events);
-        }
-    });
+        let events = Rc::new(inline_events(src));
+        *cache = Some((src.to_owned(), Rc::clone(&events)));
+        events
+    })
 }
 
 fn inline_events(src: &str) -> Vec<InlineEvent> {
