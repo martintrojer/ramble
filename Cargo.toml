@@ -34,9 +34,9 @@ ignore = "0.4"
 nucleo = "0.5"
 latex-to-unicode = "0.1"
 term-maths = "1"
-mdroots = "0.4.0"
-debrief-review = "0.6.9"
-debrief-follow = "0.6.9"
+mdroots = "0.4.3"
+debrief-review = "0.6.11"
+debrief-follow = "0.6.11"
 
 
 # Scripted fake language server for tests/lsp.rs. Not a test target itself.
