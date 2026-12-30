@@ -2,6 +2,17 @@
 
 All notable changes to ramble are documented here. Entries cover `v0.4.0` onward.
 
+## [0.5.1] - 2026-12-30
+
+### Performance
+- **Rendering & folding:** Per-layout inline-event walker (#3), bounded `syntect` `HighlightCache` for code blocks and raw view, lazy `OnceCell` row cells, single-layout reload/history restore (#14), guarded incremental heading fold-toggle splicing (#13) with `HighlightCache` reuse (#15), height-only resize skip & O(lines+links) raw link sweep (#6), and O(H) duplicate heading slugs (#11).
+- **Search, visual & navigation:** Indexed `SrcMap` (`max_end`/`min_start`), viewport-clipped search highlights & broken-link scan, lazy `n`/`N` (#7), `memchr` + non-ASCII skip in `find_all`, bounded interior-row charwise yank (#16), O(rows) linewise visual yank & viewport-clipped selection draw (#2), and fast-path `unfold_to_line` / binary-search `editor_follow` (#11).
+- **Sidebar, review, comments & picker:** Viewport-sliced files/outline sidebar, zero-syscall non-symlink review marks, `BTreeMap` `Markers::under`, cached binary-searched review row mappings (#9, #15), `TextBox` `GraphemeCursor` & wrapped-row cache (#10), empty-pattern picker fast path, viewport-sliced picker draw, and call-local backlink/codepath memos (#5).
+- **TUI loop, LSP & file watching:** Dirty-gated redraws, safe input burst batching, async serial `pane_nav` worker (#12), LSP `LineIndex`/`Overlaps` & reply-local URI/backlink caches (#4), watch reload coalescing, `mdroots` link index, and faster `walk_notes`/`Tree` walks (#8).
+
+### Changed
+- Updated `mdroots` to `0.4.3`, `debrief-review` to `0.6.11`, and `debrief-follow` to `0.6.11`.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
@@ -66,6 +77,7 @@ All notable changes to ramble are documented here. Entries cover `v0.4.0` onward
 ### Docs
 - Reorganised `config.default.toml` with section banners and prose examples.
 
+[0.5.1]: https://github.com/martintrojer/ramble/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/martintrojer/ramble/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/martintrojer/ramble/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/martintrojer/ramble/compare/v0.4.7...v0.4.8
