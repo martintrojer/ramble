@@ -176,6 +176,8 @@ impl FoldState {
 
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
+    /// Effective width used to lay out this page.
+    pub(crate) width: u16,
     pub lines: Vec<Line<'static>>,
     pub srcmap: SrcMap,
     /// For each rendered row, the 1-based source line it starts on (for
@@ -257,11 +259,15 @@ pub fn render_raw(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
     let mut r = Renderer::new(doc, width, theme, &none);
     let line_rows = r.raw(&doc.links);
     let mut page = r.finish(doc);
+    // Raw rows draw the source in byte order, including across wraps.
+    let segments = &page.srcmap.segments;
+    debug_assert!(segments.windows(2).all(|w| w[0].src.end <= w[1].src.end));
     page.heading_rows = doc
         .headings
         .iter()
         .map(|h| {
-            page.srcmap.row_for(h.range.start).or_else(|| {
+            let i = segments.partition_point(|s| s.src.end <= h.range.start);
+            segments.get(i).map(|s| s.span.row).or_else(|| {
                 let line = doc.source[..h.range.start.min(doc.source.len())]
                     .matches('\n')
                     .count();
@@ -652,6 +658,7 @@ impl<'a> Renderer<'a> {
             })
             .collect();
         RenderedPage {
+            width: self.width as u16,
             lines: self.lines,
             srcmap: SrcMap {
                 segments: self.segments,
@@ -1375,15 +1382,17 @@ impl<'a> Renderer<'a> {
             .find_syntax_by_name("Markdown")
             .unwrap_or_else(|| ss.find_syntax_plain_text());
         let mut hl = HighlightLines::new(syntax, self.syntax);
+        let mut links = links.iter().enumerate().peekable();
+        let mut active: Vec<(usize, &Range<usize>)> = Vec::new();
         let mut offset = 0;
         for line in self.src.split_inclusive('\n') {
             let end = offset + line.len();
-            let near: Vec<(usize, &Range<usize>)> = links
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.range.start < end && offset < l.range.end)
-                .map(|(i, l)| (i, &l.range))
-                .collect();
+            active.retain(|(_, range)| range.end > offset);
+            while let Some((i, link)) = links.next_if(|(_, link)| link.range.start < end) {
+                if link.range.end > offset {
+                    active.push((i, &link.range));
+                }
+            }
             let pieces = hl
                 .highlight_line(line, ss)
                 .map(|v| {
@@ -1394,13 +1403,20 @@ impl<'a> Renderer<'a> {
                 .unwrap_or_else(|_| vec![(base_style(self.p), line)]);
             let mut cells = Vec::new();
             let mut b = offset;
+            let mut candidates = active.iter().peekable();
             for (style, piece) in pieces {
                 for (i, g) in piece.grapheme_indices(true) {
                     if matches!(g, "\n" | "\r\n" | "\r") {
                         continue;
                     }
                     let at = b + i;
-                    let link = near.iter().find(|(_, r)| r.contains(&at)).map(|(i, _)| *i);
+                    // Links are sorted by start. The first unexpired one
+                    // covers this byte or starts after it, even when nested.
+                    while candidates.next_if(|(_, range)| range.end <= at).is_some() {}
+                    let link = candidates
+                        .peek()
+                        .filter(|(_, range)| range.start <= at)
+                        .map(|(i, _)| *i);
                     self.push_grapheme(&mut cells, g, at, style, link);
                 }
                 b += piece.len();

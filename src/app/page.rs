@@ -194,20 +194,28 @@ impl App {
         self.set_col(self.want_col);
     }
 
-    /// Re-render for a new terminal size, keeping the cursor and the visual
-    /// selections (active and `gv`) on the same source bytes.
+    /// Update the terminal size and re-render when the layout width changes,
+    /// keeping the cursor and visual selections on the same source bytes.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let anchor = self.cursor_anchor();
         let visual = self.visual_anchors();
         self.size = (cols, rows);
-        if let Some(p) = &self.page {
-            let rendered = self.render_page(&p.doc, p.raw, &p.folds);
-            if let Some(p) = &mut self.page {
-                p.rendered = rendered;
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|p| p.rendered.width == self.render_width())
+        {
+            self.reset_search_last_hit();
+        } else {
+            if let Some(p) = &self.page {
+                let rendered = self.render_page(&p.doc, p.raw, &p.folds);
+                if let Some(p) = &mut self.page {
+                    p.rendered = rendered;
+                }
             }
+            self.rebuild_rows();
+            self.refresh_search();
         }
-        self.rebuild_rows();
-        self.refresh_search();
         self.restore_anchor(anchor);
         self.restore_visual_anchors(visual);
         self.keep_visible();

@@ -163,6 +163,40 @@ fn links_work_raw_and_back_restores_raw() {
 }
 
 #[test]
+fn raw_link_labels_span_lines_and_prefer_the_outer_link() {
+    let source = "[first\nsecond](a.md) plain [![i](a.png)\nouter](b.md) [last](c.md)\n";
+    let mut doc = ramble::doc::parse(source.into());
+    assert_eq!(doc.links.len(), 3);
+    // Images have no link action on their own. Add an overlapping link
+    // range to exercise precedence in the renderer.
+    let mut inner = doc.links[1].clone();
+    let start = source.find("![").unwrap();
+    inner.range = start..start + "![i](a.png)".len();
+    inner.text_range = start + 2..start + 3;
+    inner.dest = "a.png".into();
+    doc.add_links(vec![inner]);
+
+    let raw = ramble::render::render_raw(&doc, 8, &ramble::render::Theme::catppuccin_mocha());
+    for (text, label) in [
+        ("first", Some(0)),
+        ("second", Some(0)),
+        ("plain", None),
+        ("a.png", Some(1)),
+        ("outer", Some(1)),
+        ("last", Some(3)),
+    ] {
+        let byte = source.find(text).unwrap();
+        let segment = raw
+            .srcmap
+            .segments
+            .iter()
+            .find(|segment| segment.src.contains(&byte))
+            .unwrap();
+        assert_eq!(segment.link, label, "{text}");
+    }
+}
+
+#[test]
 fn reload_and_resize_keep_raw() {
     let (dir, mut app) = app();
     keys(&mut app, "gR");

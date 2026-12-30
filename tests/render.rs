@@ -1229,18 +1229,18 @@ mod folding {
 
     #[test]
     fn raw_heading_rows_count_wrapped_lines() {
-        let src = "aaaaaaaaaaaaaaaaaaaa\n\n# H\n";
+        let src = "aaaaaaaaaaaaaaaaaaaa\n\n# First heading\n## Second heading\n";
         let d = parse(src.into());
         let raw = render_raw(&d, 8, &Theme::catppuccin_mocha());
-        assert_eq!(raw.heading_rows, vec![Some(4)]);
+        assert_eq!(raw.heading_rows, vec![Some(4), Some(6)]);
     }
 
     #[test]
     fn raw_heading_row_tracks_wrapped_nested_heading_start() {
-        let src = "1234. ### H\n";
+        let src = "12. ### H\n";
         let d = parse(src.into());
         let raw = render_raw(&d, 4, &Theme::catppuccin_mocha());
-        // Row 0: "1234", Row 1: ". ##", Row 2: "# H" — heading starts at byte 6 on row 1.
+        // Row 0 ends at the heading's start byte, which is drawn on row 1.
         assert_eq!(raw.heading_rows, vec![Some(1)]);
     }
 

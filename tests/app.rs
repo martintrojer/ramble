@@ -402,6 +402,67 @@ fn resize_shrinking_height_keeps_cursor_visible() {
 }
 
 #[test]
+fn height_only_resize_reuses_layout_with_visual_selection_and_search() {
+    let (_d, mut app) = app();
+    type_search(&mut app, '/', "Para 4");
+    send(&mut app, key(KeyCode::Enter));
+    keys(&mut app, "gg10j");
+    assert_eq!(app.cursor(), at(10, 0));
+    assert_eq!(row_text(&app, 10), "");
+
+    keys(&mut app, "V2j");
+    assert_eq!(app.cursor(), at(12, 0));
+    assert_eq!(row_text(&app, 12), "");
+    let spans = app.selection_spans();
+    assert!(!spans.is_empty());
+    let highlights = app.search_highlights();
+    assert_eq!(highlights.len(), 1);
+    let lines = app.page().unwrap().rendered.lines.as_ptr();
+    let hits = app.search_hits().as_ptr();
+
+    app.resize(COLS, 5);
+    assert_eq!(app.cursor(), at(12, 0));
+    assert_eq!(app.scroll(), 9);
+    assert_eq!(app.selection_spans(), spans);
+    assert_eq!(app.search_highlights(), highlights);
+    // Both buffers would be replaced while the originals were still alive.
+    assert_eq!(app.page().unwrap().rendered.lines.as_ptr(), lines);
+    assert_eq!(app.search_hits().as_ptr(), hits);
+}
+
+#[test]
+fn height_only_resize_resets_search_navigation_at_a_shared_cell() {
+    let (_d, mut app) = app_with("x e\u{301}\u{301} y e\u{301}\n".as_bytes());
+    type_search(&mut app, '/', "\u{301}");
+    send(&mut app, key(KeyCode::Enter));
+    assert_eq!(app.search_hits().len(), 3);
+    assert_eq!(app.cursor(), at(0, 2));
+    keys(&mut app, "n");
+    assert_eq!(app.cursor(), at(0, 2), "the first two hits share a cell");
+    keys(&mut app, "N");
+    assert_eq!(app.cursor(), at(0, 2), "back to the first hit");
+
+    app.resize(COLS, 5);
+    keys(&mut app, "n");
+    assert_eq!(app.cursor(), at(0, 6), "search resumes from the cursor");
+}
+
+#[test]
+fn showing_sidebar_reflows_at_the_same_terminal_size() {
+    let doc = b"alpha beta gamma delta epsilon zeta\n";
+    let (_d, mut app) = app_with(doc);
+    assert!(!app.sidebar_visible());
+    assert_eq!(total(&app), 1);
+
+    app.execute("Sidebar show");
+    assert!(app.sidebar_visible());
+    assert!(total(&app) > 1, "the sidebar takes columns from the page");
+
+    app.execute("Sidebar hide");
+    assert_eq!(total(&app), 1);
+}
+
+#[test]
 fn dir_target_has_no_page() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(
