@@ -378,6 +378,18 @@ fn unfold_helpers_open_what_hides_a_byte() {
 }
 
 #[test]
+fn unfold_to_line_preserves_front_matter_at_eof() {
+    for (src, opens) in [
+        ("---\ntitle: Note\n---", true),
+        ("---\ntitle: Note\n---\n", false),
+    ] {
+        let (_d, mut app) = app(src);
+        assert_eq!(app.unfold_to_line(4), opens);
+        assert_eq!(app.unfold_to_line(0), !opens);
+    }
+}
+
+#[test]
 fn blank_separator_after_folded_heading_does_not_reopen_it() {
     let (_d, mut app) = app("# A\n\nbody\n\n# B\n\nmore\n");
     keys(&mut app, "zc");

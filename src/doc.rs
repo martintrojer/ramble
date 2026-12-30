@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -401,7 +401,6 @@ impl Document {
 
     /// All top-level headings' `(block_idx, FoldKey)` in a single O(N) pass.
     pub fn top_level_fold_keys(&self) -> Vec<(usize, FoldKey)> {
-        use std::collections::HashMap;
         let slugs: HashMap<(usize, usize, u8), &str> = self
             .headings
             .iter()
@@ -1066,20 +1065,36 @@ fn collect_code_spans(src: &str, events: &Events<'_>) -> Vec<CodeSpan> {
 /// source) in ramble's shapes. It uses [`markdown_options`] like the
 /// layout parse, so every range lines up with it.
 fn semantic(doc: &md::Document) -> (Vec<Heading>, Vec<Link>) {
+    let has_ids = doc.headings().any(|h| h.id().is_some());
     let mut used = HashSet::new();
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let headings = doc
         .headings()
         .map(|h| Heading {
             level: h.level,
             text: h.text.to_string(),
-            // An explicit `{#id}` is the slug as written; text slugs are
-            // deduplicated against it.
-            slug: match h.id() {
-                Some(id) => {
-                    used.insert(id.to_string());
-                    id.to_string()
+            slug: if !has_ids {
+                h.slug.to_string()
+            } else if let Some(id) = h.id() {
+                // Explicit IDs claim the slug verbatim, even on collision.
+                used.insert(id.to_string());
+                id.to_string()
+            } else {
+                let base = slug::github(&h.text);
+                if used.insert(base.clone()) {
+                    base
+                } else {
+                    // Used slugs are never removed, so earlier suffixes
+                    // for this base are still taken.
+                    let suffix = next_suffix.entry(base.clone()).or_insert(1);
+                    loop {
+                        let candidate = format!("{base}-{suffix}");
+                        *suffix += 1;
+                        if used.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                    }
                 }
-                None => slug::unique(&slug::github(&h.text), &mut used),
             },
             range: h.range.clone(),
         })
