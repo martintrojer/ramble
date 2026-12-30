@@ -223,17 +223,19 @@ impl App {
     }
 
     /// From the tick: re-read the batch at most once per [`REVIEW_POLL`].
-    pub(super) fn review_tick(&mut self, now: Instant) {
+    pub(super) fn review_tick(&mut self, now: Instant) -> bool {
         let Some(store) = &mut self.review.store else {
-            return;
+            return false;
         };
         if self.review.polled_at.is_some_and(|t| now < t + REVIEW_POLL) {
-            return;
+            return false;
         }
         self.review.polled_at = Some(now);
         if let Ok(true) = store.reload() {
             self.review_refresh_markers();
+            return true;
         }
+        false
     }
 
     /// Rebuild the markers from the batch and re-lay out the gutter and

@@ -246,6 +246,7 @@ pub struct App {
     /// launcher's split (`pane_nav::spawn_capped` by default: never
     /// blocks long).
     pane_runner: Box<launch::Runner>,
+    pane_focus: Option<pane_nav::PaneFocus>,
     /// Environment lookup for `${editor}` and the multiplexer's
     /// variables (`$TMUX`, `$REX_SESSION`, ...).
     env: Box<launch::EnvLookup>,
@@ -340,6 +341,7 @@ impl App {
             term_out,
             runner: Box::new(launch::system_run),
             pane_runner: Box::new(pane_nav::spawn_capped),
+            pane_focus: Some(pane_nav::PaneFocus::default()),
             env: Box::new(|k| std::env::var(k).ok()),
             leader_bindings,
             launch_reloaded_at: None,
@@ -409,6 +411,7 @@ impl App {
         runner: impl FnMut(&LaunchCommand) -> anyhow::Result<Exit> + 'static,
     ) -> Self {
         self.pane_runner = Box::new(runner);
+        self.pane_focus = None;
         self
     }
 
@@ -466,7 +469,9 @@ impl App {
             AppEvent::Resize(cols, rows) => {
                 self.sidebar_terminal_resized(cols, rows);
             }
-            AppEvent::Tick(now) => self.tick(now),
+            AppEvent::Tick(now) => {
+                self.tick(now);
+            }
             AppEvent::FsWatch(path, ev) => self.fs_event(&path, ev),
             AppEvent::Lsp(ev) => self.lsp_event(ev),
             AppEvent::Mouse(m, now) => {
@@ -508,11 +513,13 @@ impl App {
 
     /// Called once per loop iteration (at least every 100 ms): advances the
     /// clock used for the slow-request spinner, opens the key clue and
-    /// re-reads the review batch once a second.
-    pub fn tick(&mut self, now: Instant) {
+    /// re-reads the review batch once a second. Returns whether either
+    /// changed what needs to be drawn.
+    pub fn tick(&mut self, now: Instant) -> bool {
         self.now = now;
-        self.clue_tick(now);
-        self.review_tick(now);
+        let clue_changed = self.clue_tick(now);
+        let review_changed = self.review_tick(now);
+        clue_changed || review_changed
     }
 
     pub fn mode(&self) -> Mode {
