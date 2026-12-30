@@ -2014,3 +2014,30 @@ fn ctrl_d_u_in_split_mode_use_each_panes_own_height() {
     app.handle_key(ctrl('u'));
     assert_eq!(app.outline_selected(), Some(0));
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_folders_are_folders_and_other_links_are_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    write(&root, "B.md", "");
+    write(&root, "a.md", "");
+    write(&root, "z/z.md", "");
+    write(dir.path(), "other/t.md", "");
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(dir.path().join(to), root.join(at)).unwrap();
+    };
+    link("other", "Linked");
+    link("other/t.md", "c.md");
+    link("nowhere", "d.md");
+    let mut tree = Tree::new(&root, false);
+    assert_eq!(
+        names(&tree),
+        ["Linked", "z", "a.md", "B.md", "c.md", "d.md"]
+    );
+    let dirs: Vec<bool> = tree.visible_items().iter().map(|i| i.is_dir).collect();
+    assert_eq!(dirs, [true, true, false, false, false, false]);
+    let linked = tree.visible_items()[0].path.clone();
+    tree.expand(&linked);
+    assert_eq!(names(&tree)[..2], ["Linked", "  t.md"]);
+}

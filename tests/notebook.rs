@@ -177,6 +177,32 @@ fn walk_lists_markdown_respecting_ignores_and_depth() {
     assert_eq!(details, ["1/2/3/4/5/6/7/ok.md", "a.md"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn walk_through_a_symlinked_root_keeps_walked_paths_and_skips_links_below() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    std::fs::write(real.join("sub/n.md"), "").unwrap();
+    std::fs::write(dir.path().join("out.md"), "").unwrap();
+    let link = |to: &std::path::Path, at: std::path::PathBuf| {
+        std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    link(&dir.path().join("out.md"), real.join("file-link.md"));
+    link(&real.join("sub"), real.join("dir-link"));
+    link(&real, dir.path().join("link"));
+    // The root itself, and a root below a symlinked ancestor.
+    for (root, detail) in [("link", "sub/n.md"), ("link/sub", "n.md")] {
+        let root = dir.path().join(root);
+        let items = notebook::walk_notes(&root);
+        let got: Vec<_> = items
+            .iter()
+            .map(|i| (i.detail.as_str(), i.path.clone().unwrap()))
+            .collect();
+        assert_eq!(got, [(detail, root.join(detail))]);
+    }
+}
+
 #[test]
 fn links_items_from_the_local_parse() {
     let d = doc::parse("[one](a.md) and [[wiki]] and <https://x.y>\n".into());
