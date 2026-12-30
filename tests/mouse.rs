@@ -889,6 +889,39 @@ fn clicks_in_a_scrolled_picker_hit_the_drawn_row() {
     assert_eq!(opened(&t), "f20.md");
 }
 
+#[test]
+fn scrolled_picker_keeps_its_short_tail_when_the_viewport_grows() {
+    let mut t = many();
+    t.keys(" zl");
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    for _ in 0..29 {
+        t.app.handle_key(down);
+    }
+    t.draw();
+    assert_eq!(t.app.layout().picker.unwrap().skip, 20);
+
+    let mut taller = Terminal::new(TestBackend::new(SIZE.0, 24)).unwrap();
+    taller.draw(|f| ramble::ui::draw(f, &t.app)).unwrap();
+    let picker = t.app.layout().picker.unwrap();
+    assert_eq!(t.app.picker().unwrap().items.len(), 30);
+    assert_eq!((picker.skip, picker.items.height), (20, 10));
+    let at = (picker.items.x, picker.items.y + 2);
+    assert_eq!(t.app.hit(at.0, at.1), Hit::PickerItem(22));
+    assert_eq!(
+        t.app.hit(picker.items.x, picker.items.bottom()),
+        Hit::Picker
+    );
+    t.click(at, 0);
+    assert_eq!(t.app.picker().unwrap().selected, 22);
+    taller.draw(|f| ramble::ui::draw(f, &t.app)).unwrap();
+    assert_eq!(t.app.layout().picker.unwrap().skip, 20);
+
+    t.keys("l2");
+    t.draw();
+    assert_eq!(t.app.picker().unwrap().selected, 0);
+    assert_eq!(t.app.layout().picker.unwrap().skip, 0);
+}
+
 // --- mouse_outline_wheel_unfocused -------------------------------------------
 
 /// A page with 80 headings; the sidebar shows the outline only (auto).

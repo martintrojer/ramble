@@ -2,6 +2,7 @@
 //! (`templates/Model.lean`, `~/x.rs:12`, `/etc/hosts:3:1`) become links.
 //! Checked once per page load or reload; nothing else is a link.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use super::App;
@@ -109,18 +110,22 @@ impl App {
         }
         let dirs = self.code_path_dirs(path);
         let home = (self.env)("HOME").map(PathBuf::from);
+        let mut resolved_spans: HashMap<&str, Option<(PathBuf, Option<usize>)>> = HashMap::new();
         let links: Vec<Link> = doc
             .code_spans
             .iter()
             .filter_map(|c| {
-                let (resolved, line) = resolve(&c.text, &dirs, home.as_deref())?;
+                let (resolved, line) = resolved_spans
+                    .entry(c.text.as_str())
+                    .or_insert_with(|| resolve(&c.text, &dirs, home.as_deref()))
+                    .as_ref()?;
                 Some(Link {
                     kind: LinkKind::CodePath,
                     dest: c.text.trim().to_string(),
                     range: c.range.clone(),
                     text_range: c.text_range.clone(),
-                    resolved: Some(resolved),
-                    line,
+                    resolved: Some(resolved.clone()),
+                    line: *line,
                 })
             })
             .collect();

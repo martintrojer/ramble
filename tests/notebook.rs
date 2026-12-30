@@ -217,6 +217,21 @@ fn fuzzy_filter_ranks_and_keeps_order_for_empty_queries() {
 }
 
 #[test]
+fn picker_filter_distinguishes_empty_atoms_from_literal_whitespace() {
+    let items = ["plain", "with\ttab"].map(|label| Item {
+        label: label.into(),
+        ..Item::default()
+    });
+    for query in ["", "   ", "!", "^$"] {
+        assert_eq!(picker_filter(&items, query), [0, 1], "{query:?}");
+    }
+    assert_eq!(picker_filter(&items, "\t"), [1]);
+    // The escaped space matches the separator between label and detail.
+    assert_eq!(picker_filter(&items, r"\ "), [0, 1]);
+    assert!(picker_filter(&items, r"!\ ").is_empty());
+}
+
+#[test]
 fn front_matter_is_not_a_heading_for_labels() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

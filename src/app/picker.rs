@@ -9,6 +9,7 @@
 //! mdroots' worker instead (`mdroots_glue`), with the same seq rule; the
 //! worker builds the items.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -20,6 +21,7 @@ use super::keys::{Action, KeyResult};
 use super::mdroots_glue::{PickerAnswer, PickerQuery};
 use super::{App, Mode};
 use crate::backend::lsp::notebook::{self as lsp_notebook, zk};
+use crate::doc::LinkKind;
 use crate::lsp::Kind;
 use crate::nav::{self, Target};
 use crate::notebook::{self, Item, Op, Sources};
@@ -122,6 +124,9 @@ impl Picker {
 /// detail), best score first; all items in order for an empty query.
 pub fn filter(items: &[Item], query: &str) -> Vec<usize> {
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    if pattern.atoms.is_empty() {
+        return (0..items.len()).collect();
+    }
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     let mut scored: Vec<(usize, u32)> = items
@@ -670,15 +675,20 @@ impl App {
     fn first_link_to(&self, target: &Path) -> Option<usize> {
         let page = self.page.as_ref()?;
         let dir = self.link_dir();
+        let mut checked_local = HashSet::new();
         page.doc.links.iter().enumerate().position(|(i, link)| {
-            let path = match self.link_target(i) {
-                Some(p) => p.to_path_buf(),
-                None => match nav::resolve(&link.dest, &link.kind, &dir) {
-                    Target::File { path, .. } => path,
-                    _ => return false,
-                },
-            };
-            canonical(&path) == target
+            if let Some(path) = self.link_target(i) {
+                return canonical(path) == target;
+            }
+            // A prior local match would already have stopped the scan.
+            let key = (link.dest.as_str(), link.kind == LinkKind::Wiki);
+            if !checked_local.insert(key) {
+                return false;
+            }
+            match nav::resolve(&link.dest, &link.kind, &dir) {
+                Target::File { path, .. } => canonical(&path) == target,
+                _ => false,
+            }
         })
     }
 

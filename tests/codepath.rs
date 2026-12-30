@@ -144,6 +144,24 @@ fn resolution_order_file_dir_then_vcs_root_then_tree_root() {
 }
 
 #[test]
+fn repeated_code_paths_keep_each_occurrences_ranges() {
+    let source = "`a.rs:3` and `a.rs:3`\n\n`missing.rs` and `missing.rs`\n";
+    let (_dir, app) = app_with(source, &["a.rs"]);
+    let links = code_paths(&app);
+    assert_eq!(links.len(), 2);
+    assert_eq!(
+        (links[0].range.clone(), links[1].range.clone()),
+        (0..8, 13..21)
+    );
+    assert_eq!(
+        (links[0].text_range.clone(), links[1].text_range.clone()),
+        (1..7, 14..20)
+    );
+    assert_eq!(links[0].resolved, links[1].resolved);
+    assert_eq!((links[0].line, links[1].line), (Some(3), Some(3)));
+}
+
+#[test]
 fn line_and_column_suffixes() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();

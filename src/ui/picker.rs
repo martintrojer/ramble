@@ -65,30 +65,34 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) -> Option<ListArea>
         return Some(hit);
     }
     let count = p.items.len();
-    let rows: Vec<ListItem> = p
-        .items
-        .iter()
-        .map(|it| {
+    // Keep the last frame's offset until the selection leaves the viewport.
+    // A short tail can leave blank rows below it.
+    let mut off = app.layout().picker.map_or(0, |l| l.skip);
+    let height = usize::from(list.height);
+    if !list.is_empty() {
+        off = off.min(count - 1);
+        if p.selected < off {
+            off = p.selected;
+        } else if p.selected >= off + height {
+            off = p.selected + 1 - height;
+        }
+        let end = off.saturating_add(height).min(count);
+        let rows = p.items[off..end].iter().map(|it| {
             ListItem::new(Line::from(vec![
                 Span::raw(it.label.clone()),
                 Span::styled(format!("  {}", it.detail), base.fg(pal.muted)),
             ]))
-        })
-        .collect();
-    // Start from the last frame's offset, so a click does not shift the
-    // list under the pointer; ratatui scrolls only to show the selection.
-    let prev = app.layout().picker.map_or(0, |l| l.skip);
-    let mut state = ListState::default()
-        .with_selected(Some(p.selected))
-        .with_offset(prev);
-    frame.render_stateful_widget(
-        List::new(rows)
-            .style(base)
-            .highlight_style(Style::new().bg(pal.cursor_bg).add_modifier(Modifier::BOLD)),
-        list,
-        &mut state,
-    );
-    hit.skip = state.offset();
+        });
+        let mut state = ListState::default().with_selected(Some(p.selected - off));
+        frame.render_stateful_widget(
+            List::new(rows)
+                .style(base)
+                .highlight_style(Style::new().bg(pal.cursor_bg).add_modifier(Modifier::BOLD)),
+            list,
+            &mut state,
+        );
+    }
+    hit.skip = off;
     super::scrollbar::draw(frame, app, "picker", list, count, hit.skip);
     let shown = count.saturating_sub(hit.skip).min(list.height as usize) as u16;
     hit.items = Rect::new(list.x, list.y, list.width, shown);
