@@ -125,7 +125,7 @@ impl App {
         }
     }
 
-    fn render_width(&self) -> u16 {
+    pub(super) fn render_width(&self) -> u16 {
         let cols = self
             .size
             .0

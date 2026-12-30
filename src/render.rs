@@ -233,6 +233,47 @@ pub struct RenderedPage {
     pub heading_rows: Vec<Option<usize>>,
 }
 
+impl RenderedPage {
+    /// Replace the rows of `splice` with its fragment, leaving the page
+    /// [`render_page`] would give for the new folds.
+    pub(crate) fn splice(&mut self, splice: FoldSplice) {
+        let FoldSplice {
+            rows: Range { start, end },
+            fragment,
+        } = splice;
+        // Every old row at or after `end` moves here.
+        let new_end = start + fragment.lines.len();
+        let moved = |row: usize| row - end + new_end;
+
+        for (row, new) in self.heading_rows.iter_mut().zip(fragment.heading_rows) {
+            *row = match (new, *row) {
+                (Some(r), _) => Some(start + r),
+                (None, Some(r)) if r >= end => Some(moved(r)),
+                (None, Some(r)) if r >= start => None,
+                (None, kept) => kept,
+            };
+        }
+
+        let mut segments = std::mem::take(&mut self.srcmap.segments);
+        let lo = segments.partition_point(|s| s.span.row < start);
+        let hi = segments.partition_point(|s| s.span.row < end);
+        for s in &mut segments[hi..] {
+            s.span.row = moved(s.span.row);
+        }
+        let mut new = fragment.srcmap.segments;
+        for s in &mut new {
+            s.span.row += start;
+        }
+        segments.splice(lo..hi, new);
+        self.srcmap = SrcMap::new(segments);
+
+        self.lines.splice(start..end, fragment.lines);
+        self.source_lines.splice(start..end, fragment.source_lines);
+        self.anchored.splice(start..end, fragment.anchored);
+        self.row_blocks.splice(start..end, fragment.row_blocks);
+    }
+}
+
 /// Lay out `doc` at `width` columns, front matter left out (print mode).
 pub fn render(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
     render_with(doc, width, theme, &doc::inline_walker(doc))
@@ -262,10 +303,140 @@ pub(crate) fn render_page_cached(
         r.front_matter(fm, &doc.fm_fields, !folds.fm_folded);
         fm_rows = 0..r.lines.len() - 1;
     }
-    r.top_blocks(doc, Some(&folds.headings));
+    r.top_blocks(doc, 0..doc.blocks.len(), Some(&folds.headings));
     let mut page = r.finish(doc);
     page.fm_rows = fm_rows;
     page
+}
+
+/// How to turn a page laid out with one fold state into another's layout.
+pub(crate) enum FoldPatch {
+    /// The change is hidden in both states: the layout stands.
+    Unchanged,
+    Splice(Box<FoldSplice>),
+}
+
+/// Rows `rows` of an old layout and what [`render_page`] draws there under
+/// the new folds. Row numbers inside `fragment` count from its first row.
+pub(crate) struct FoldSplice {
+    pub(crate) rows: Range<usize>,
+    pub(crate) fragment: RenderedPage,
+}
+
+/// The patch from `old`, the [`render_page`] layout of `doc` with `from`,
+/// to its layout with `to`. `width` and `theme` must be the ones `old` was
+/// laid out with. `None` when anything is unexpected: lay out in full.
+///
+/// Only the sections of the changed headings are laid out again, plus the
+/// heading after them. Every row's source line depends on the rows above
+/// it (`source_lines` never decreases, and separators repeat the last
+/// one), so the rows after the splice stand only if it ends on the same
+/// source line as before.
+pub(crate) fn fold_patch(
+    doc: &Document,
+    width: u16,
+    theme: &Theme,
+    old: &RenderedPage,
+    from: &FoldState,
+    to: &FoldState,
+) -> Option<FoldPatch> {
+    let n = old.lines.len();
+    if from.fm_folded != to.fm_folded
+        || old.width != width.max(1)
+        || [
+            old.source_lines.len(),
+            old.anchored.len(),
+            old.row_blocks.len(),
+        ] != [n; 3]
+        || old.heading_rows.len() != doc.headings.len()
+    {
+        return None;
+    }
+    let Some(blocks) = changed_blocks(doc, &from.headings, &to.headings)? else {
+        return Some(FoldPatch::Unchanged);
+    };
+
+    // The old rows of `blocks`, from the separator before the first one.
+    let rows_of = |b: usize| {
+        let first = old.row_blocks.iter().position(|x| *x == Some(b))?;
+        let len = old.row_blocks[first..]
+            .iter()
+            .take_while(|x| **x == Some(b))
+            .count();
+        Some(first..first + len)
+    };
+    let first = rows_of(blocks.start)?.start;
+    let start = if blocks.start > 0 {
+        first
+            .checked_sub(1)
+            .filter(|&r| old.row_blocks[r].is_none())?
+    } else {
+        // Row 0, or the row after the front matter's blank.
+        let top = if doc.fm.is_some() {
+            old.fm_rows.end + 1
+        } else {
+            0
+        };
+        (first == top).then_some(first)?
+    };
+    let next = (blocks.end < doc.blocks.len()).then_some(blocks.end);
+    let end = match next {
+        Some(b) => rows_of(b)?.end,
+        None => n,
+    };
+    if start >= end || (end < n && old.row_blocks[end].is_some()) {
+        return None;
+    }
+
+    let inlines = doc::inline_walker(doc);
+    let mut r = Renderer::new(doc, width, theme, &inlines);
+    if let Some(above) = start.checked_sub(1) {
+        r.line_above = old.source_lines[above];
+    }
+    let upto = next.map_or(blocks.end, |b| b + 1);
+    r.top_blocks(doc, blocks.start..upto, Some(&to.headings));
+    let fragment = r.finish(doc);
+    if next.is_some() && fragment.row_blocks.last() != Some(&next)
+        || end < n && fragment.source_lines.last() != Some(&old.source_lines[end - 1])
+    {
+        return None;
+    }
+    Some(FoldPatch::Splice(Box::new(FoldSplice {
+        rows: start..end,
+        fragment,
+    })))
+}
+
+/// The top-level blocks whose layout differs between the folded headings
+/// `from` and `to`: from the first changed heading to the end of the last
+/// changed section. Both ends are visible in both states. `Some(None)`
+/// when every change is hidden in both; `None` when a changed index is
+/// not a foldable heading.
+fn changed_blocks(
+    doc: &Document,
+    from: &BTreeSet<usize>,
+    to: &BTreeSet<usize>,
+) -> Option<Option<Range<usize>>> {
+    let mut out: Option<Range<usize>> = None;
+    let mut both = from.intersection(to).copied().peekable();
+    let mut hidden_until = 0;
+    for &i in from.symmetric_difference(to) {
+        doc.section_body_range(i)?;
+        while let Some(h) = both.next_if(|&h| h < i) {
+            if h >= hidden_until {
+                hidden_until = doc.section_end(h);
+            }
+        }
+        if i < hidden_until {
+            continue;
+        }
+        let end = doc.section_end(i);
+        out = Some(match out {
+            Some(r) => r.start..r.end.max(end),
+            None => i..end,
+        });
+    }
+    Some(out)
 }
 
 /// Text of the folded front-matter marker row.
@@ -293,7 +464,7 @@ pub fn render_with(
     inlines: &dyn Fn(Range<usize>) -> Vec<Inline>,
 ) -> RenderedPage {
     let mut r = Renderer::new(doc, width, theme, inlines);
-    r.top_blocks(doc, None);
+    r.top_blocks(doc, 0..doc.blocks.len(), None);
     r.finish(doc)
 }
 
@@ -672,6 +843,8 @@ struct Renderer<'a> {
     lines: Vec<Line<'static>>,
     segments: Vec<Segment>,
     source_lines: Vec<usize>,
+    /// Source line of the row above the first one laid out.
+    line_above: usize,
     anchored: Vec<bool>,
     /// Top-level block being laid out.
     cur_block: Option<usize>,
@@ -702,6 +875,7 @@ impl<'a> Renderer<'a> {
             lines: Vec::new(),
             segments: Vec::new(),
             source_lines: Vec::new(),
+            line_above: 1,
             anchored: Vec::new(),
             cur_block: None,
             row_blocks: Vec::new(),
@@ -942,7 +1116,7 @@ impl<'a> Renderer<'a> {
             spans.push(Span::styled(text, s));
         }
         self.lines.push(Line::from(spans));
-        let prev = self.source_lines.last().copied().unwrap_or(1);
+        let prev = self.source_lines.last().copied().unwrap_or(self.line_above);
         let line = byte.map_or(prev, |b| self.line_of(b).max(prev));
         self.source_lines.push(line);
         self.anchored.push(byte.is_some());
@@ -1108,12 +1282,25 @@ impl<'a> Renderer<'a> {
         wrap(self.tokens(inlines, base), avail, base)
     }
 
-    /// The document's top-level blocks. Blocks hidden by a folded heading
-    /// in `folded` are skipped before any separator is emitted.
-    fn top_blocks(&mut self, doc: &Document, folded: Option<&BTreeSet<usize>>) {
+    /// The top-level blocks `range` of the document, the first of them
+    /// visible; a separator precedes every block but the document's first.
+    /// Blocks hidden by a folded heading in `folded` are skipped before any
+    /// separator is emitted.
+    fn top_blocks(
+        &mut self,
+        doc: &Document,
+        range: Range<usize>,
+        folded: Option<&BTreeSet<usize>>,
+    ) {
         let mut hidden_until = 0;
-        let mut emitted = false;
-        for (i, block) in doc.blocks.iter().enumerate() {
+        let mut emitted = range.start > 0;
+        for (i, block) in doc
+            .blocks
+            .iter()
+            .enumerate()
+            .take(range.end)
+            .skip(range.start)
+        {
             if i < hidden_until {
                 continue;
             }
