@@ -5,6 +5,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ramble::app::{App, Cursor, StartOptions, StartTarget};
 use ramble::config::{Config, SidebarShow};
+use ramble::render::{FoldState, Theme, render_page, render_raw};
+use ratatui::{Terminal, backend::TestBackend};
 use tempfile::TempDir;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -166,4 +168,159 @@ fn hash_inside_a_word_skips_that_word_like_vim() {
     let (_d, mut app) = app_with("foo foo foo\n");
     keys(&mut app, "$#");
     assert_eq!(app.cursor(), at(0, 4));
+}
+
+#[test]
+fn source_spans_match_a_linear_scan_across_layouts() {
+    let doc = ramble::doc::parse(
+        "---\ntitle: A note\ntags: [one, two]\n---\n\n\
+         | Left | Right |\n| --- | --- |\n\
+         | a long cell that wraps onto several rows | right cell text |\n\n\
+         $$\n\\frac{1}{2}\n$$\n\n[](target.md) a\u{0301} 日本\n"
+            .into(),
+    );
+    let theme = Theme::catppuccin_mocha();
+    for width in [20, 40, 120] {
+        let expanded = render_page(&doc, width, &theme, &FoldState::default());
+        let folded = render_page(
+            &doc,
+            width,
+            &theme,
+            &FoldState {
+                fm_folded: true,
+                ..FoldState::default()
+            },
+        );
+        if width == 20 {
+            assert!(
+                expanded
+                    .srcmap
+                    .segments
+                    .windows(2)
+                    .any(|pair| pair[0].src.start > pair[1].src.start),
+                "fixture must exercise source ranges that run backwards"
+            );
+        }
+        let raw = render_raw(&doc, width, &theme);
+        for (view, page) in [("expanded", expanded), ("folded", folded), ("raw", raw)] {
+            let map = page.srcmap;
+            for pair in map.segments.windows(2) {
+                let [a, b] = [&pair[0].span, &pair[1].span];
+                assert!(a.row < b.row || a.row == b.row && a.col_end <= b.col_start);
+            }
+            for start in 0..=doc.source.len() {
+                for end in start..=doc.source.len() {
+                    let expected: Vec<_> = map
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            if start == end {
+                                s.src.contains(&start)
+                            } else {
+                                s.src.start < end && start < s.src.end
+                            }
+                        })
+                        .map(|s| s.span)
+                        .collect();
+                    assert_eq!(
+                        map.spans_for(start..end),
+                        expected,
+                        "{width} {view} {start}..{end}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn viewport_search_paint_matches_full_highlights() {
+    let source = format!(
+        "outside a\n\n{}a\u{0301} a aa\n\n$\\alpha\\alpha\\alpha$\n\n{}",
+        "filler\n\n".repeat(18),
+        "filler a\n\n".repeat(12),
+    );
+    let (_d, mut app) = app_with(&source);
+    app.goto_source_line(37);
+    keys(&mut app, "/a");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let cursor = app.cursor();
+    let palette = app.theme().palette;
+    let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    term.draw(|f| ramble::ui::draw(f, &app)).unwrap();
+    let area = app.layout().text.unwrap();
+    let rows = app.scroll()..app.scroll() + usize::from(area.height);
+    let full = app.search_highlights();
+    assert!(row_text(&app, cursor.row).contains("a\u{0301}"));
+    assert!(rows.contains(&(cursor.row + 2)));
+    assert!(
+        row_text(&app, cursor.row + 2).contains('α'),
+        "cursor {cursor:?}, viewport {rows:?}: {:?}",
+        rows.clone()
+            .map(|row| row_text(&app, row))
+            .collect::<Vec<_>>(),
+    );
+    assert!(full.iter().any(|s| s.row < rows.start));
+    assert!(full.iter().any(|s| s.row >= rows.end));
+    let mut expected = vec![vec![None; usize::from(area.width)]; rows.len()];
+    for span in full.iter().filter(|s| rows.contains(&s.row)) {
+        let cols = span.col_start..span.col_end;
+        let color = if cursor.row == span.row && cols.contains(&cursor.col) {
+            palette.orange
+        } else {
+            palette.yellow
+        };
+        expected[span.row - rows.start][cols].fill(Some(color));
+    }
+    assert!(
+        expected
+            .iter()
+            .flatten()
+            .any(|&c| c == Some(palette.orange))
+    );
+    assert!(
+        expected
+            .iter()
+            .flatten()
+            .any(|&c| c == Some(palette.yellow))
+    );
+    let screen = term.backend().buffer();
+    for (y, row) in expected.iter().enumerate() {
+        for (x, &color) in row.iter().enumerate() {
+            let bg = screen[(area.x + x as u16, area.y + y as u16)].bg;
+            let actual = [palette.orange, palette.yellow].contains(&bg).then_some(bg);
+            assert_eq!(actual, color, "viewport cell ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn next_and_previous_use_source_order_in_a_wrapped_table() {
+    let (_d, mut app) = app_with(
+        "| Left | Right |\n| --- | --- |\n\
+         | a very long phrase that wraps across many rows x | x words here |\n\n\
+         bottom\n",
+    );
+    keys(&mut app, "/x");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let left = app.cursor();
+    assert!(row_text(&app, left.row).contains("rows x"));
+    keys(&mut app, "n");
+    let right = app.cursor();
+    assert!(row_text(&app, right.row).contains("x words"));
+    assert!(left.row > right.row, "left hit wraps below the right hit");
+    keys(&mut app, "N");
+    assert_eq!(app.cursor(), left);
+    keys(&mut app, "GN");
+    assert_eq!(
+        app.cursor(),
+        right,
+        "backwards from below picks the last source hit"
+    );
+    keys(&mut app, "ggn");
+    assert_eq!(
+        app.cursor(),
+        left,
+        "forwards from above picks the first source hit"
+    );
 }

@@ -45,7 +45,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 
     let top = app.scroll();
-    let bottom = top + area.height as usize;
+    let bottom = top.saturating_add(area.height as usize);
     let on_screen = |row: usize| row >= top && row < bottom;
     let buf = frame.buffer_mut();
     // Links a diagnostic covers: muted.
@@ -77,8 +77,8 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().bg(p.cursor_bg),
         );
     }
-    for s in app.search_highlights() {
-        if !on_screen(s.row) || s.col_start as u16 >= area.width {
+    for s in app.search_highlights_in(top..bottom) {
+        if s.col_start as u16 >= area.width {
             continue;
         }
         let w = (s.col_end.min(area.width as usize) - s.col_start) as u16;
