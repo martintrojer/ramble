@@ -163,7 +163,7 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) -> Option<ListArea> {
         };
         let lead = arrow_col + ICON;
         let name_w = Span::raw(i.name.as_str()).width();
-        let mark = review_mark(p, app, &i.path, width.saturating_sub(lead), name_w);
+        let mark = review_mark(p, app.tree_marker(i), width.saturating_sub(lead), name_w);
         let room = width.saturating_sub(lead + mark.width());
         let text = format!("{}{icon}{}", " ".repeat(indent), clip_middle(&i.name, room));
         let current = open.as_deref() == Some(i.path.as_path());
@@ -203,12 +203,11 @@ fn files_title(app: &App, tree: &Tree, width: usize) -> String {
 /// Never clipped: the name gives way.
 fn review_mark(
     p: Palette,
-    app: &App,
-    path: &std::path::Path,
+    marker: Option<(char, Option<usize>)>,
     room: usize,
     name_w: usize,
 ) -> Span<'static> {
-    match app.file_marker(path) {
+    match marker {
         Some((c, Some(n))) => {
             let full = format!(" {c} {n}");
             let full_w = Span::raw(full.as_str()).width();

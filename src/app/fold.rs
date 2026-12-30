@@ -330,7 +330,15 @@ impl App {
             return None;
         }
         let width = self.render_width();
-        render::fold_patch(&p.doc, width, &self.theme, &p.rendered, &p.folds, folds)
+        render::fold_patch(
+            &p.doc,
+            width,
+            &self.theme,
+            &p.rendered,
+            &p.folds,
+            folds,
+            Some(&mut self.highlight.borrow_mut()),
+        )
     }
 
     /// Put the cursor back on `anchor` after a re-layout: on row 0 when its
@@ -525,6 +533,24 @@ mod tests {
                     headings,
                 });
             }
+        }
+    }
+
+    #[test]
+    fn reopening_rendered_code_uses_the_highlight_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "# Code\n\n```rust\nfn demo() {}\n```\n";
+        let mut app = app(dir.path(), src, 80);
+        let open_rows = app.rows.len();
+        assert_eq!(app.highlight.borrow().code_uses(), 1);
+
+        for (close, open) in [("zc", "zo"), ("zM", "zR")] {
+            run(&mut app, &Op::Keys(close));
+            assert!(app.rows.len() < open_rows);
+            let before = app.highlight.borrow().code_uses();
+            run(&mut app, &Op::Keys(open));
+            assert_eq!(app.rows.len(), open_rows);
+            assert_eq!(app.highlight.borrow().code_uses(), before + 1, "{open}");
         }
     }
 

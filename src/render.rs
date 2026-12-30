@@ -223,7 +223,7 @@ pub struct RenderedPage {
     pub srcmap: SrcMap,
     /// For each rendered row, the 1-based source line it starts on (for
     /// `<leader>o` and review markers). Rows with no source (blank
-    /// separators) repeat the previous value.
+    /// separators) repeat the previous value. The values never decrease.
     pub source_lines: Vec<usize>,
     /// For each rendered row, whether it has a source anchor: drawn
     /// source text, or a fallback byte (blank code lines, empty raw
@@ -346,6 +346,7 @@ pub(crate) fn fold_patch(
     old: &RenderedPage,
     from: &FoldState,
     to: &FoldState,
+    cache: Option<&mut HighlightCache>,
 ) -> Option<FoldPatch> {
     let n = old.lines.len();
     if from.fm_folded != to.fm_folded
@@ -397,6 +398,7 @@ pub(crate) fn fold_patch(
 
     let inlines = doc::inline_walker(doc);
     let mut r = Renderer::new(doc, width, theme, &inlines);
+    r.cache = cache;
     if let Some(above) = start.checked_sub(1) {
         r.line_above = old.source_lines[above];
     }

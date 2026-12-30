@@ -207,6 +207,8 @@ pub struct TreeItem {
     pub is_dir: bool,
     pub expanded: bool,
     pub markdown: bool,
+    /// This entry or an ancestor below the canonical root is a symlink.
+    pub(crate) through_symlink: bool,
 }
 
 /// One heading of the outline.
@@ -227,6 +229,7 @@ struct Node {
     path: PathBuf,
     name: String,
     is_dir: bool,
+    is_symlink: bool,
 }
 
 /// The file tree under a root. Directories are read one level at a time,
@@ -351,14 +354,18 @@ impl Tree {
             .filter(|e| e.depth() >= 1)
             .inspect(|_| self.entries_read += 1)
             .filter(|e| e.depth() == 1)
-            .map(|e| Node {
-                path: e.path().to_path_buf(),
-                name: e.file_name().to_string_lossy().into_owned(),
-                // Only a symlink needs a stat to see what it points to.
-                is_dir: match e.file_type() {
-                    Some(t) if !t.is_symlink() => t.is_dir(),
-                    _ => e.path().is_dir(),
-                },
+            .map(|e| {
+                // Only a symlink or unknown type needs a stat.
+                let (is_dir, is_symlink) = match e.file_type() {
+                    Some(t) if !t.is_symlink() => (t.is_dir(), false),
+                    _ => (e.path().is_dir(), true),
+                };
+                Node {
+                    path: e.path().to_path_buf(),
+                    name: e.file_name().to_string_lossy().into_owned(),
+                    is_dir,
+                    is_symlink,
+                }
             })
             .collect();
         sort_nodes(&mut nodes);
@@ -384,6 +391,7 @@ impl Tree {
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             is_dir: true,
+            is_symlink: p.symlink_metadata().map_or(true, |m| m.is_symlink()),
         });
         sort_nodes(&mut nodes);
         Some(std::borrow::Cow::Owned(nodes))
@@ -510,11 +518,11 @@ impl Tree {
     /// hidden entries, minus rows not matching the filter.
     pub fn visible_items(&self) -> Vec<TreeItem> {
         let mut out = Vec::new();
-        self.push_items(&self.root, 0, &mut out);
+        self.push_items(&self.root, 0, false, &mut out);
         out
     }
 
-    fn push_items(&self, dir: &Path, depth: usize, out: &mut Vec<TreeItem>) {
+    fn push_items(&self, dir: &Path, depth: usize, through_symlink: bool, out: &mut Vec<TreeItem>) {
         let Some(nodes) = self.listed(dir) else {
             return;
         };
@@ -531,6 +539,7 @@ impl Tree {
                 continue;
             }
             let expanded = n.is_dir && self.expanded.contains(&n.path);
+            let through_symlink = through_symlink || n.is_symlink;
             if matches(&n.name, self.filter.as_deref()) {
                 out.push(TreeItem {
                     path: n.path.clone(),
@@ -539,10 +548,11 @@ impl Tree {
                     is_dir: n.is_dir,
                     expanded,
                     markdown,
+                    through_symlink,
                 });
             }
             if expanded {
-                self.push_items(&n.path, depth + 1, out);
+                self.push_items(&n.path, depth + 1, through_symlink, out);
             }
         }
     }
@@ -898,7 +908,7 @@ impl App {
                     };
                     need.push(sidebar_width::cols(&files_title(&title, t.filter())));
                     for i in t.visible_items() {
-                        let mark = match self.file_marker(&i.path) {
+                        let mark = match self.tree_marker(&i) {
                             Some((c, Some(n))) => format!(" {c} {n}"),
                             Some((c, None)) => format!(" {c}"),
                             None => String::new(),

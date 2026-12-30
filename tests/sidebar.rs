@@ -2042,6 +2042,61 @@ fn symlinked_folders_are_folders_and_other_links_are_files() {
     assert_eq!(names(&tree)[..2], ["Linked", "  t.md"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn review_marks_fit_and_draw_on_file_links_and_descendants_of_directory_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("tree");
+    let open = write(&root, "doc.md", "# Doc\n");
+    let file = write(dir.path(), "targets/real.md", "# Real\n");
+    let nested = write(
+        dir.path(),
+        "targets/folder/nested/reviewed-descendant.md",
+        "# Nested\n",
+    );
+    std::os::unix::fs::symlink(&file, root.join("reviewed-alias.md")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("targets/folder"), root.join("linked")).unwrap();
+    let mut app = sized(
+        &root,
+        StartTarget::File(open),
+        config(SidebarMode::Files),
+        (120, 16),
+    );
+
+    let unmarked = app.sidebar_cols();
+    let mut marks = ramble::app::Markers::default();
+    for (target, count) in [(file, 12), (nested, 3)] {
+        marks.files.insert(
+            target.canonicalize().unwrap(),
+            ramble::app::FileMarks {
+                count,
+                lines: vec![(1, 1)],
+            },
+        );
+    }
+    app.set_review_markers(marks);
+    let collapsed = app.sidebar_cols();
+    assert_eq!(collapsed, unmarked + 5, "file alias gets the full marker");
+
+    win(&mut app, 'h');
+    keys(&mut app, "ggljl");
+    // Seven prefix columns at depth two, then the name, marker, padding and border.
+    assert_eq!(
+        app.sidebar_cols(),
+        7 + "reviewed-descendant.md".len() as u16 + 4 + 2
+    );
+    let rows = screen(&app, 120, 16);
+    let rendered: Vec<_> = rows.iter().map(|r| side(r).trim_end()).collect();
+    for want in [
+        "reviewed-alias.md ● 12",
+        "▾ linked ●",
+        "▾ nested ●",
+        "reviewed-descendant.md ● 3",
+    ] {
+        assert!(rendered.iter().any(|r| r.ends_with(want)), "{rendered:?}");
+    }
+}
+
 /// Only the shown tree rows are built: a scrolled list still draws the
 /// selection and review marks, and a click hits the row under the pointer.
 #[test]
