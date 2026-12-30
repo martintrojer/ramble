@@ -2,10 +2,12 @@
 //! [`FoldState`] of front matter and headings, and the re-layout.
 //! Everything is a no-op in raw view, which ignores folds.
 
+use std::cell::OnceCell;
+
 use super::App;
 use super::page::Anchor;
 use crate::doc::{Block, Document, FoldKey};
-use crate::render::FoldState;
+use crate::render::{self, FoldPatch, FoldState};
 
 /// What the cursor row belongs to.
 enum Where {
@@ -276,12 +278,30 @@ impl App {
             None
         };
         let visual = self.visual_anchors();
-        let rendered = self.render_page(&p.doc, false, &folds);
+        match self.fold_patch(&folds) {
+            Some(patch) => {
+                if let FoldPatch::Splice(s) = patch
+                    && let Some(p) = &mut self.page
+                {
+                    self.rows.splice(
+                        s.rows.clone(),
+                        std::iter::repeat_with(OnceCell::new).take(s.fragment.lines.len()),
+                    );
+                    p.rendered.splice(*s);
+                    self.review.line_rows.get_mut().clear();
+                }
+            }
+            None => {
+                let rendered = self.render_page(&p.doc, false, &folds);
+                if let Some(p) = &mut self.page {
+                    p.rendered = rendered;
+                }
+                self.rebuild_rows();
+            }
+        }
         if let Some(p) = &mut self.page {
             p.folds = folds;
-            p.rendered = rendered;
         }
-        self.rebuild_rows();
         self.refresh_search();
         if let Some(row) = segless_block.and_then(|b| {
             self.page
@@ -296,6 +316,21 @@ impl App {
         }
         self.restore_visual_anchors(visual);
         self.keep_visible();
+    }
+
+    /// The patch from the current layout to the one with `folds`; `None`
+    /// when the page must be laid out in full.
+    fn fold_patch(&self, folds: &FoldState) -> Option<FoldPatch> {
+        #[cfg(test)]
+        if tests::FULL.get() {
+            return None;
+        }
+        let p = self.page.as_ref().filter(|p| !p.raw)?;
+        if self.rows.len() != p.rendered.lines.len() {
+            return None;
+        }
+        let width = self.render_width();
+        render::fold_patch(&p.doc, width, &self.theme, &p.rendered, &p.folds, folds)
     }
 
     /// Put the cursor back on `anchor` after a re-layout: on row 0 when its
@@ -399,5 +434,295 @@ fn set(doc: &Document, folds: &mut FoldState, t: usize, close: bool, recursive: 
         } else {
             folds.headings.remove(&i);
         }
+    }
+}
+
+/// The spliced layout against the full one, down to the private state
+/// (motion cells, search, visual anchors). `tests/fold.rs` holds the
+/// key-driven checks of the public page.
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::app::{StartOptions, StartTarget};
+    use crate::config::{Config, SidebarShow};
+
+    thread_local! {
+        /// Lay out in full on every fold change.
+        pub(super) static FULL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn app(dir: &Path, src: &str, cols: u16) -> App {
+        let path = dir.join("a.md");
+        std::fs::write(&path, src).unwrap();
+        let mut config = Config::default();
+        config.sidebar.show = SidebarShow::Never;
+        config.lsp.server = vec![];
+        let opts = StartOptions {
+            target: StartTarget::File(path),
+            tree_root: dir.to_path_buf(),
+            config,
+            review_cache: None,
+            mdroots: crate::app::MdrootsOptions::memory(),
+        };
+        App::new(opts, (cols, 12)).unwrap()
+    }
+
+    /// Everything a fold change may touch.
+    fn state(app: &App) -> [String; 4] {
+        let p = app.page.as_ref().unwrap();
+        [
+            format!("{:?}", p.rendered),
+            format!(
+                "{:?}",
+                (0..app.rows.len())
+                    .map(|r| app.cells(r))
+                    .collect::<Vec<_>>()
+            ),
+            format!("{:?} {:?}", p.folds, app.search),
+            format!(
+                "{:?} {} {} {:?} {:?} {:?}",
+                app.cursor, app.want_col, app.scroll, app.visual, app.mode, app.status
+            ),
+        ]
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Keys(&'static str),
+        /// Fold exactly the foldable headings whose bit is set.
+        Folds(u32),
+    }
+
+    fn run(app: &mut App, op: &Op) {
+        match op {
+            Op::Keys(s) => {
+                for c in s.chars() {
+                    let code = match c {
+                        '\n' => KeyCode::Enter,
+                        '\x1b' => KeyCode::Esc,
+                        c => KeyCode::Char(c),
+                    };
+                    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
+            Op::Folds(bits) => {
+                let p = app.page.as_ref().unwrap();
+                let headings = (0..p.doc.blocks.len())
+                    .filter(|&i| foldable(&p.doc, i))
+                    .enumerate()
+                    .filter(|(k, _)| bits >> (k % 32) & 1 == 1)
+                    .map(|(_, i)| i)
+                    .collect();
+                let fm_folded = p.folds.fm_folded;
+                app.apply_folds(FoldState {
+                    fm_folded,
+                    headings,
+                });
+            }
+        }
+    }
+
+    const BLOCKS: &[&str] = &[
+        "plain needle body",
+        "two source lines\nneedle *here* with [a link](b.md) and `code`, long enough to wrap",
+        "日本語のテキスト needle e\u{301}e\u{301} 👩‍👩‍👧 mixed wide text",
+        "- one\n- # Needle in a list\n  - nested\n\n    para\n- [x] done\n-",
+        "> ## In a quote\n>\n> needle\n> - x",
+        "> [!NOTE]\n> alert needle",
+        "| a | needle |\n|---|--:|\n| 1 | two words |\n| | |",
+        "```rust\nfn needle() {}\n\n\tlet x = 1;\n```",
+        "```\n```",
+        "```math\n\\frac{a}{b}\n```",
+        "$$\\frac{a}{b}$$",
+        "math $x^2$ inline[^1]",
+        "[^1]: a note\n\n    # Noted\n\n    needle",
+        "[^longlabel]: ### Deep",
+        "[ref]: https://example.com",
+        "<div>\nneedle\n</div>",
+        "<!-- hidden -->",
+        "---",
+        "Setext needle\n===",
+        "Setext two\n---",
+    ];
+
+    fn docs() -> impl Strategy<Value = String> {
+        let title = prop_oneof![
+            4 => Just(" Title"),
+            1 => Just(""),
+            1 => Just(" [needle](b.md) 日本語 title long enough to wrap"),
+        ];
+        let block = prop_oneof![
+            (1..=6usize, title).prop_map(|(l, t)| format!("{}{t}", "#".repeat(l))),
+            (1..=2usize).prop_map(|l| format!("{} Same", "#".repeat(l))),
+            proptest::sample::select(BLOCKS).prop_map(str::to_string),
+        ];
+        let fm = proptest::sample::select(vec![
+            "",
+            "",
+            "---\ntitle: needle\ntags: [a, b]\n---\n\n",
+            "---\nnot: [parsed\n---\n",
+        ]);
+        // A single newline between blocks leaves separators out of the source.
+        let sep = proptest::sample::select(vec!["\n\n", "\n\n", "\n\n\n", "\n"]);
+        let blocks = proptest::collection::vec((block, sep), 1..16);
+        (fm, blocks, any::<bool>(), any::<bool>()).prop_map(|(fm, blocks, crlf, eol)| {
+            let mut src = fm.to_string();
+            for (b, sep) in blocks {
+                src.push_str(&b);
+                src.push_str(sep);
+            }
+            if !eol {
+                src.truncate(src.trim_end().len());
+            }
+            if crlf {
+                src = src.replace('\n', "\r\n");
+            }
+            src
+        })
+    }
+
+    fn ops() -> impl Strategy<Value = Vec<Op>> {
+        let folds = proptest::sample::select(vec![
+            "za", "zA", "zc", "zC", "zo", "zO", "zm", "zr", "zM", "zR", "ggza",
+        ]);
+        let moves = proptest::sample::select(vec![
+            "j",
+            "3j",
+            "k",
+            "G",
+            "gg",
+            "}",
+            "{",
+            "5w",
+            "$",
+            "]]",
+            "[[",
+            "v",
+            "V",
+            "\x1b",
+            "gv",
+            "/needle\n",
+            "/e\n",
+            "n",
+            "N",
+            "\x1b",
+        ]);
+        let op = prop_oneof![
+            3 => folds.prop_map(Op::Keys),
+            3 => moves.prop_map(Op::Keys),
+            2 => any::<u32>().prop_map(Op::Folds),
+        ];
+        proptest::collection::vec(op, 1..16)
+    }
+
+    proptest! {
+        #[test]
+        fn a_spliced_page_is_the_full_page(
+            src in docs(),
+            cols in prop_oneof![1u16..=9, 10u16..=20, Just(80u16)],
+            ops in ops(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spliced = app(dir.path(), &src, cols);
+            let mut full = app(dir.path(), &src, cols);
+            for (i, op) in ops.iter().enumerate() {
+                run(&mut spliced, op);
+                FULL.set(true);
+                run(&mut full, op);
+                FULL.set(false);
+                for (a, b) in state(&spliced).iter().zip(&state(&full)) {
+                    prop_assert_eq!(a, b, "op {}: {:?}", i, op);
+                }
+            }
+        }
+    }
+
+    const SRC: &str = "# A\n\nbody\n\n## B\n\nb\n\n### C\n\nc\n\n## D\n\nd\n\n# E\n\ne\n";
+
+    fn folds(headings: &[usize]) -> FoldState {
+        FoldState {
+            fm_folded: false,
+            headings: headings.iter().copied().collect(),
+        }
+    }
+
+    /// The old rows replaced on going from folds `from` to `to`: `None` for
+    /// a full layout, an empty range when the layout stands.
+    fn patched(app: &mut App, from: &[usize], to: &[usize]) -> Option<std::ops::Range<usize>> {
+        app.apply_folds(folds(from));
+        Some(match app.fold_patch(&folds(to))? {
+            FoldPatch::Unchanged => 0..0,
+            FoldPatch::Splice(s) => s.rows,
+        })
+    }
+
+    #[test]
+    fn only_the_changed_sections_are_laid_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path(), SRC, 80);
+        // Blocks: A 0, B 2, C 4, D 6, E 8. Levels 1 and 2 have a rule row.
+        let row = |app: &App, b: usize| {
+            let rows = &app.page.as_ref().unwrap().rendered.row_blocks;
+            rows.iter().position(|x| *x == Some(b)).unwrap()
+        };
+        let (b, d, n) = (row(&app, 2), row(&app, 6), app.rows.len());
+        // B's separator to the end of D's rows; nothing below.
+        assert_eq!(patched(&mut app, &[], &[2]), Some(b - 1..d + 2));
+        assert_eq!(patched(&mut app, &[], &[8]), Some(row(&app, 8) - 1..n));
+        // C is hidden before and after.
+        assert_eq!(patched(&mut app, &[2], &[2, 4]), Some(0..0));
+        assert_eq!(patched(&mut app, &[0], &[0, 2, 4, 6]), Some(0..0));
+        // Hidden in only one state: B's section counts.
+        assert_eq!(patched(&mut app, &[], &[2, 4]), Some(b - 1..d + 2));
+        assert!(patched(&mut app, &[0], &[0, 4, 8]).unwrap().start > 0);
+    }
+
+    #[test]
+    fn anything_unexpected_is_laid_out_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path(), SRC, 80);
+        // Not a heading, and out of range.
+        assert_eq!(patched(&mut app, &[], &[1]), None);
+        assert_eq!(patched(&mut app, &[], &[2, 99]), None);
+        assert!(patched(&mut app, &[], &[2]).is_some());
+
+        let fm = FoldState {
+            fm_folded: !app.page.as_ref().unwrap().folds.fm_folded,
+            ..folds(&[2])
+        };
+        assert!(app.fold_patch(&fm).is_none());
+
+        app.size.0 = 60;
+        assert!(app.fold_patch(&folds(&[2])).is_none(), "stale width");
+        app.size.0 = 80;
+
+        let cells = app.rows.pop().unwrap();
+        assert!(app.fold_patch(&folds(&[2])).is_none(), "motion cells");
+        app.rows.push(cells);
+
+        fn page(app: &mut App) -> &mut crate::render::RenderedPage {
+            &mut app.page.as_mut().unwrap().rendered
+        }
+        let good = page(&mut app).clone();
+        page(&mut app).anchored.pop();
+        assert!(app.fold_patch(&folds(&[2])).is_none(), "row lengths");
+        *page(&mut app) = good.clone();
+        // The last replaced row ends on another source line, so the rows
+        // below it could not stand.
+        let d = good.row_blocks.iter().position(|x| *x == Some(6)).unwrap();
+        page(&mut app).source_lines[d + 1] += 1;
+        assert!(app.fold_patch(&folds(&[2])).is_none(), "source line");
+        *page(&mut app) = good.clone();
+        page(&mut app).row_blocks[d - 1] = Some(5);
+        page(&mut app).row_blocks[d + 2] = Some(7);
+        assert!(app.fold_patch(&folds(&[2])).is_none(), "ownership");
+        *page(&mut app) = good;
+        assert!(app.fold_patch(&folds(&[2])).is_some());
     }
 }

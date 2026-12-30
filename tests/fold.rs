@@ -1057,3 +1057,121 @@ fn reload_and_history_keep_the_view_beside_a_sidebar_and_a_review_gutter() {
         assert_eq!(app.cursor().row, cursor.row);
     }
 }
+
+/// Documents whose layout stresses a fold splice, by what they exercise.
+const SPLICE_DOCS: &[(&str, &str)] = &[
+    ("nested", SRC),
+    ("separator source line", "# A\n\nbody\n\n# B\n"),
+    (
+        "first and last",
+        "intro\n\n# A\n\na needle\n\n# Z\n\nlast needle",
+    ),
+    ("empty titles", "#\n\na\n\n##\n\nb needle\n\n#\n\nc\n"),
+    (
+        "skipped levels",
+        "### C\n\nc\n\n# A\n\n#### D\n\nd needle\n\n## B\n\nb\n\n# E\n\n###### F\n\nf\n",
+    ),
+    (
+        "nested headings",
+        "# A\n\n- # In list\n- x\n\n> ## In quote\n>\n> needle\n\n## B\n\nfoot[^1]\n\n[^1]: note\n\n    # In note\n\n# C\n\n> # Last\n",
+    ),
+    (
+        "blocks",
+        "# Table\n\n| a | needle |\n|---|--:|\n| 1 | two words |\n\n## Math\n\n$$\\frac{a}{b}$$\n\n```math\nx^2\n```\n\n## Code\n\n```rust\nfn needle() {}\n\n\tlet x;\n```\n\n# Html\n\n<div>\nneedle\n</div>\n\n---\n\n## Empty code\n\n```\n```\n\n# End\n",
+    ),
+    (
+        "unicode",
+        "# 日本語 見出し\n\nテキスト needle テキスト\n\n## é 👩‍👩‍👧 é\n\nneedle e\u{301}\n\n# Ω\n\nω [needle](b.md)\n",
+    ),
+];
+
+/// The page is what a full layout of its document and folds gives.
+fn assert_full_layout(app: &App, width: u16, at: &str) {
+    let p = app.page().unwrap();
+    let full = ramble::render::render_page(&p.doc, width, app.theme(), &p.folds);
+    assert_eq!(format!("{:?}", p.rendered), format!("{full:?}"), "{at}");
+}
+
+#[test]
+fn a_fold_change_gives_the_full_layout() {
+    const KEYS: &[&str] = &[
+        "za", "]]", "zA", "j", "zc", "]]", "zC", "k", "zo", "]]", "zO", "zm", "]]", "zm", "zr",
+        "za", "G", "zm", "zr", "zr", "zM", "zo", "zM", "zm", "zR", "/needle", "n", "zc", "n", "zM",
+        "n", "N", "v", "gg", "za", "G", "za", "gv", "zR",
+    ];
+    let fm = "---\ntitle: x\ntags: [a, b]\n---\n\n";
+    for &(name, body) in SPLICE_DOCS {
+        let crlf = format!("{fm}{body}").replace('\n', "\r\n");
+        for src in [body, crlf.as_str()] {
+            for width in [10, 17, 80] {
+                // Each start reaches other headings with the same keys.
+                for start in ["ggzo", "3]]"] {
+                    let (_d, mut app) = app(src);
+                    app.resize(width, 40);
+                    keys(&mut app, start);
+                    for (i, k) in KEYS.iter().enumerate() {
+                        keys(&mut app, k);
+                        if k.starts_with('/') {
+                            enter(&mut app);
+                        }
+                        let at = format!("{name}, width {width}, from {start}, key {i} {k}");
+                        assert_full_layout(&app, width, &at);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cursor, selection, search hits and heading motions after a fold change
+/// are what they are after laying the same page out from scratch.
+#[test]
+fn positions_after_a_fold_change_match_a_fresh_layout() {
+    for &(name, src) in SPLICE_DOCS {
+        for fold in ["zc", "zo", "zm", "zr", "zA"] {
+            for before in ["G", "2]]jzc", "zM]]"] {
+                let (_d, mut app) = app(src);
+                keys(&mut app, "/needle");
+                enter(&mut app);
+                keys(&mut app, before);
+                keys(&mut app, fold);
+                keys(&mut app, "V");
+                let seen = |app: &App| {
+                    (
+                        app.search_hits().to_vec(),
+                        app.search_highlights(),
+                        text(app),
+                    )
+                };
+                // Walk the headings and words of the page: the motion cells.
+                let walk = |app: &mut App| {
+                    let mut at = Vec::new();
+                    for k in ["gg", "]]", "]]", "]]", "[[", "gg", "$", "j", "j", "j"]
+                        .into_iter()
+                        .chain(std::iter::repeat_n("w", 30))
+                        .chain(["n", "N"])
+                    {
+                        keys(app, k);
+                        at.push((app.cursor(), app.selection_spans()));
+                    }
+                    at
+                };
+                let now = seen(&app);
+                let here = app.cursor();
+                // A width change lays the page out in full.
+                let (_e, mut fresh) = self::app(src);
+                fresh.resize(39, 40);
+                keys(&mut fresh, "/needle");
+                enter(&mut fresh);
+                keys(&mut fresh, before);
+                keys(&mut fresh, fold);
+                keys(&mut fresh, "V");
+                fresh.resize(40, 40);
+                let at = format!("{name}: {before} {fold}");
+                assert_eq!(now, seen(&fresh), "{at}");
+                assert_eq!(here.row, fresh.cursor().row, "{at}");
+                assert_eq!(walk(&mut app), walk(&mut fresh), "{at}");
+            }
+        }
+    }
+}
