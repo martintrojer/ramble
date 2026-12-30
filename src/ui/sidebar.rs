@@ -227,28 +227,26 @@ fn review_mark(
 fn draw_outline(frame: &mut Frame, app: &App, area: Rect) -> Option<ListArea> {
     let p = app.theme().palette;
     let width = area.width as usize;
-    let rows: Vec<Line> = app
-        .outline()
-        .into_iter()
-        .map(|o| {
-            let (indent, text_col) = row_prefix(o.level.saturating_sub(1).into(), width, 0);
-            let room = width.saturating_sub(text_col);
-            Line::from(vec![
-                gutter(p, o.current),
-                Span::styled(
-                    format!("{}{}", " ".repeat(indent), clip_end(&o.text, room)),
-                    Style::new().fg(p.text),
-                ),
-            ])
-        })
-        .collect();
+    let items = app.outline();
+    let row = |n: usize| {
+        let o = &items[n];
+        let (indent, text_col) = row_prefix(o.level.saturating_sub(1).into(), width, 0);
+        let room = width.saturating_sub(text_col);
+        Line::from(vec![
+            gutter(p, o.current),
+            Span::styled(
+                format!("{}{}", " ".repeat(indent), clip_end(&o.text, room)),
+                Style::new().fg(p.text),
+            ),
+        ])
+    };
     let focused = app.focus() == Focus::Outline;
     Some(draw_list(
         frame,
         (app, "outline"),
         area,
         title(p, clip_end(OUTLINE_TITLE, width), focused),
-        (rows.len(), |n: usize| rows[n].clone()),
+        (items.len(), row),
         p.cursor_bg,
         (app.outline_selected(), app.sidebar_list_top(Focus::Outline)),
     ))
