@@ -33,9 +33,8 @@ impl App {
     }
 
     /// Re-lay out the current page raw (or rendered) without moving the
-    /// cursor, always re-rendering (the folds may have changed). Reload
-    /// and history restore call this before placing it.
-    pub(super) fn relayout_raw(&mut self, on: bool) {
+    /// cursor.
+    fn relayout_raw(&mut self, on: bool) {
         let Some(p) = &self.page else { return };
         let rendered = self.render_page(&p.doc, on, &p.folds);
         if let Some(p) = &mut self.page {

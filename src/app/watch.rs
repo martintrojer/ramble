@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher as _};
 
+use super::page::PageView;
 use super::sidebar::Tree;
 use super::{App, AppEvent};
 
@@ -279,13 +280,16 @@ impl App {
     fn reload_from(&mut self, path: &Path, bytes: &[u8]) {
         let anchor = self.cursor_anchor();
         let fold_byte = self.fold_cursor_byte();
-        let (scroll, status, raw) = (self.scroll, self.status.clone(), self.raw());
-        let folds = self
-            .page
-            .as_ref()
-            .map(|p| (p.folds.fm_folded, super::fold::fold_keys(&p.doc, &p.folds)));
+        let (scroll, status) = (self.scroll, self.status.clone());
+        // The carried folds replace the config default; new headings start
+        // unfolded.
+        let page_view = self.page.as_ref().map(|p| PageView {
+            raw: p.raw,
+            fm_folded: p.folds.fm_folded,
+            folded_headings: super::fold::fold_keys(&p.doc, &p.folds),
+        });
         let view = self.tree().map(Tree::view);
-        if !self.open_bytes(path, bytes) {
+        if !self.open_bytes(path, bytes, page_view.as_ref()) {
             return;
         }
         // open_bytes reveals the file in the tree, expanding its ancestors
@@ -294,12 +298,6 @@ impl App {
         if let (Some(v), Some(t)) = (view, self.tree_mut()) {
             t.restore_view(v);
         }
-        // The carried folds replace the config default; set before the
-        // layout, which reads them. New headings start unfolded.
-        if let Some((fm_folded, keys)) = &folds {
-            self.set_folds_from_keys(*fm_folded, keys);
-        }
-        self.relayout_raw(raw);
         self.banner = None;
         if self.status.is_empty() {
             self.status = status;

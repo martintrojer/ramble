@@ -974,3 +974,86 @@ fn raw_goto_source_line_does_not_mutate_stored_folds() {
     assert_eq!(app.page().unwrap().folds, before);
     assert_eq!(text(&app)[app.cursor().row], "c body");
 }
+
+/// Reload and history restore bring back the folds and the raw view with
+/// the sidebar and review gutter taking columns: the page is laid out for
+/// the width left, and the cursor stays on its text at its screen row.
+#[test]
+fn reload_and_history_keep_the_view_beside_a_sidebar_and_a_review_gutter() {
+    use debrief_review::{Comment, Review};
+    use ramble::config::SidebarMode;
+    use ramble::render::{Theme, render_page, render_raw};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let path = root.join("a.md");
+    let words = "some words to wrap ".repeat(6);
+    let body: String = (0..30)
+        .map(|i| format!("[link{i}](b.md) {words}\n\n"))
+        .collect();
+    let src = format!("# Head\n\nhidden\n\n# Second heading\n\n{body}");
+    std::fs::write(&path, &src).unwrap();
+    std::fs::write(root.join("b.md"), "# B\n").unwrap();
+    let cache = root.join("cache");
+    let mut o = opts(&root, &path, |c| {
+        c.sidebar.show = SidebarShow::Always;
+        c.sidebar.default = SidebarMode::Outline;
+    });
+    o.review_cache = Some(cache.clone());
+    let mut app = App::new(o, (90, 14)).unwrap();
+
+    // The page equals a fresh layout at the width left for it.
+    let check = |app: &App, raw: bool| {
+        let p = app.page().unwrap();
+        assert_eq!(p.raw, raw);
+        assert_eq!(p.folds.headings.len(), 1, "Head stays folded");
+        let width = 90 - app.sidebar_cols() - app.review_gutter();
+        let t = Theme::catppuccin_mocha();
+        let want = if raw {
+            render_raw(&p.doc, width, &t)
+        } else {
+            render_page(&p.doc, width, &t, &p.folds)
+        };
+        assert_eq!(p.rendered.lines, want.lines);
+        assert_eq!(p.rendered.srcmap, want.srcmap);
+    };
+    let row = |app: &App| text(app)[app.cursor().row].clone();
+
+    goto(&mut app, "Head");
+    keys(&mut app, "zc");
+    for raw in [false, true] {
+        if raw {
+            keys(&mut app, "gR");
+        }
+        goto(&mut app, if raw { "[link20]" } else { "link20" });
+        keys(&mut app, "0zt2k2j");
+        assert!(app.scroll() > 0);
+
+        // The reload finds a new comment (the gutter opens) and a wider
+        // outline (the sidebar grows).
+        let (gutter, cols) = (app.review_gutter(), app.sidebar_cols());
+        if !raw {
+            let mut r = Review::open(&cache, &root).unwrap();
+            r.add(Comment::on_file("a.md", 7..=7, "x", "n")).unwrap();
+        }
+        let wide = "wide ".repeat(if raw { 5 } else { 4 });
+        std::fs::write(&path, format!("{src}\n# {wide}\n")).unwrap();
+        app.reload();
+        check(&app, raw);
+        assert_eq!((gutter, app.review_gutter()), (u16::from(raw), 1));
+        assert!(app.sidebar_cols() > cols, "{} > {cols}", app.sidebar_cols());
+        assert!(row(&app).contains("link20"), "{}", row(&app));
+
+        let (cursor, scroll) = (app.cursor(), app.scroll());
+        if raw {
+            keys(&mut app, "l");
+        }
+        enter(&mut app);
+        assert!(app.title().ends_with("b.md"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.title().ends_with("a.md"));
+        check(&app, raw);
+        assert_eq!(app.scroll(), scroll);
+        assert_eq!(app.cursor().row, cursor.row);
+    }
+}
