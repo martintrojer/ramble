@@ -1865,6 +1865,7 @@ dependencies = [
  "latex-to-unicode",
  "lsp-types",
  "mdroots",
+ "memchr",
  "notify",
  "nucleo",
  "proptest",

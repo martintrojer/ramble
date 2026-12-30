@@ -220,6 +220,11 @@ fn ordered(a: Cursor, b: Cursor) -> (Cursor, Cursor) {
     }
 }
 
+/// The smallest range holding both `a` and `b`.
+fn cover(a: Range<usize>, b: Range<usize>) -> Range<usize> {
+    a.start.min(b.start)..a.end.max(b.end)
+}
+
 /// `Copied …` status text.
 fn copied(text: &str) -> String {
     let lines = text.lines().count();
@@ -678,44 +683,58 @@ impl App {
         Some(start..end)
     }
 
+    /// Source bytes from the first to the last grapheme of `row` that lies
+    /// in `lo..=hi` and is drawn from source.
+    fn row_bytes(&self, row: usize, lo: Cursor, hi: Cursor) -> Option<Range<usize>> {
+        let text = line_text(self.page.as_ref()?.rendered.lines.get(row)?);
+        let gs = graphemes(&text);
+        let selected = |i: &usize| {
+            let g = &gs[*i];
+            !((row == lo.row && g.col + g.w <= lo.col) || (row == hi.row && g.col > hi.col))
+        };
+        let bytes = |i| self.grapheme_bytes(row, &text, &gs, i);
+        // Drawn graphemes without source (prefixes, bullets) map to
+        // nothing; take the first and last that do.
+        let first = (0..gs.len()).filter(selected).find_map(bytes)?;
+        let last = (0..gs.len()).rev().filter(selected).find_map(bytes)?;
+        Some(cover(first, last))
+    }
+
     /// Charwise: source bytes from the first to the last drawn grapheme in
     /// `lo..=hi` (inclusive positions; `col` usize::MAX = end of row).
     fn char_text(&self, lo: Cursor, hi: Cursor) -> String {
-        let Some(p) = &self.page else {
-            return String::new();
-        };
-        let mut range: Option<Range<usize>> = None;
-        for row in lo.row..=hi.row.min(self.last_row()) {
-            let Some(line) = p.rendered.lines.get(row) else {
-                break;
-            };
-            let text = line_text(line);
-            let gs = graphemes(&text);
-            let selected: Vec<usize> = (0..gs.len())
-                .filter(|&i| {
-                    let g = &gs[i];
-                    !((row == lo.row && g.col + g.w <= lo.col) || (row == hi.row && g.col > hi.col))
-                })
-                .collect();
-            // Drawn graphemes without source (prefixes, bullets) map to
-            // nothing; take the first and last that do.
-            let first = selected
-                .iter()
-                .find_map(|&i| self.grapheme_bytes(row, &text, &gs, i));
-            let last = selected
-                .iter()
-                .rev()
-                .find_map(|&i| self.grapheme_bytes(row, &text, &gs, i));
-            for b in first.into_iter().chain(last) {
-                {
-                    range = Some(match range {
-                        None => b,
-                        Some(r) => r.start.min(b.start)..r.end.max(b.end),
-                    });
-                }
+        self.char_range(lo, hi)
+            .and_then(|r| Some(self.page.as_ref()?.doc.source[r].to_string()))
+            .unwrap_or_default()
+    }
+
+    /// The bytes [`App::char_text`] copies: what [`App::row_bytes`] of every
+    /// selected row covers. Mapping graphemes is slow, so once the outermost
+    /// rows with source are mapped, a row between them is only mapped when
+    /// one of its segments reaches outside the range so far (wrapped table
+    /// cells, footnotes): a row's bytes always lie within its segments.
+    fn char_range(&self, lo: Cursor, hi: Cursor) -> Option<Range<usize>> {
+        let mut rows = lo.row..hi.row.min(self.last_row()) + 1;
+        let row_bytes = |row| self.row_bytes(row, lo, hi);
+        let mut range = rows.find_map(row_bytes)?;
+        if let Some(b) = rows.by_ref().rev().find_map(row_bytes) {
+            range = cover(range, b);
+        }
+        let map = &self.page.as_ref()?.rendered.srcmap;
+        // Bottom up: the lowest row most likely has the last byte.
+        for segs in map
+            .segments_in(rows)
+            .chunk_by(|a, b| a.span.row == b.span.row)
+            .rev()
+        {
+            let inside = |s: &Segment| range.start <= s.src.start && s.src.end <= range.end;
+            if !segs.iter().all(inside)
+                && let Some(b) = row_bytes(segs[0].span.row)
+            {
+                range = cover(range, b);
             }
         }
-        range.map_or_else(String::new, |r| p.doc.source[r].to_string())
+        Some(range)
     }
 
     /// 1-based inclusive source lines represented by rows `lo..=hi`.
@@ -849,5 +868,146 @@ impl App {
             out.push(span);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::super::{MdrootsOptions, StartOptions, StartTarget};
+    use super::*;
+    use crate::config::{Config, FoldLevel, SidebarShow};
+
+    /// Blocks drawn in every way a row can map to source.
+    const BLOCKS: &[(&str, &str)] = &[
+        (
+            "prose",
+            "Plain *some* **bold** text that wraps\nover a soft break, and a hard one  \nhere &amp; an \\* escape.\n",
+        ),
+        (
+            "utf8",
+            "Caf\u{e9} e\u{301}t\u{e9} \u{65e5}\u{672c}\u{8a9e}\u{306e}\u{6587}\u{7ae0} \u{1f469}\u{200d}**\u{1f469}** x*\u{301}y* \u{1f1e6}**\u{1f1e7}\u{1f1e8}** end\n",
+        ),
+        (
+            "table",
+            "| long first cell that wraps a lot | b |\n|---|--:|\n| caf\u{e9} one two three four | x |\n| y | another cell which wraps \u{65e5}\u{672c} |\n",
+        ),
+        (
+            "mixed",
+            "> quoted text that is long enough to wrap\n> - item [link](x.md)\n\n1. one\n2. two `code`\n\n---\n\n$\\alpha^2 + \\beta$ math\n",
+        ),
+        ("code", "```rust\nfn a() {\n\tb();\n\n}\n```\n"),
+        (
+            "footnote",
+            "Early[^n] ref.\n\n[^n]: The note body, drawn elsewhere.\n\nLate text.\n",
+        ),
+        (
+            "heading",
+            "## Folded *head*\n\nhidden body\n\n### Child\n\nmore hidden\n",
+        ),
+        ("setext", "Top\n===\n\n\n\nafter blanks\n"),
+        ("html", "<div>\n  raw html\n</div>\n\n<!-- note -->\n"),
+    ];
+
+    fn app(dir: &Path, text: &str, cols: u16, fold: FoldLevel) -> App {
+        let path = dir.join("a.md");
+        std::fs::write(&path, text).unwrap();
+        let mut config = Config::default();
+        config.sidebar.show = SidebarShow::Never;
+        config.lsp.server = vec![];
+        config.render.fold = fold;
+        let opts = StartOptions {
+            target: StartTarget::File(path),
+            tree_root: dir.to_path_buf(),
+            config,
+            review_cache: Some(dir.join("cache")),
+            mdroots: MdrootsOptions::memory(),
+        };
+        App::new(opts, (cols, 12)).unwrap()
+    }
+
+    /// Compare with mapping every selected grapheme of every row, over every
+    /// pair of rows.
+    fn check(app: &App, what: &str) {
+        let p = app.page.as_ref().unwrap();
+        let mapped: Vec<Vec<(usize, usize, Range<usize>)>> = (0..app.total_rows())
+            .map(|row| {
+                let text = line_text(&p.rendered.lines[row]);
+                let gs = graphemes(&text);
+                (0..gs.len())
+                    .filter_map(|i| {
+                        let src = app.grapheme_bytes(row, &text, &gs, i)?;
+                        Some((gs[i].col, gs[i].col + gs[i].w, src))
+                    })
+                    .collect()
+            })
+            .collect();
+        let reference = |lo: Cursor, hi: Cursor| {
+            let mut range: Option<Range<usize>> = None;
+            for (row, gs) in mapped.iter().enumerate().take(hi.row + 1).skip(lo.row) {
+                let mut sel = gs
+                    .iter()
+                    .filter(|(_, end, _)| row != lo.row || *end > lo.col)
+                    .filter(|(col, _, _)| row != hi.row || *col <= hi.col)
+                    .map(|(_, _, src)| src.clone());
+                let first = sel.next();
+                for b in first.into_iter().chain(sel.next_back()) {
+                    range = Some(range.map_or(b.clone(), |r| cover(r, b)));
+                }
+            }
+            range.map_or("", |r| &p.doc.source[r])
+        };
+        for a in 0..mapped.len() {
+            for b in a..mapped.len() {
+                for (c1, c2) in [(0, usize::MAX), (3, 11), (11, 3)] {
+                    let (lo, hi) = ordered(Cursor { row: a, col: c1 }, Cursor { row: b, col: c2 });
+                    let got = app.char_text(lo, hi);
+                    assert_eq!(got, reference(lo, hi), "{what}: {lo:?}..={hi:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn charwise_text_matches_mapping_every_grapheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let all: String = BLOCKS.iter().map(|(_, b)| format!("{b}\n")).collect();
+        for cols in [16, 40] {
+            for (name, text) in BLOCKS.iter().copied().chain([("all", all.as_str())]) {
+                for fold in [FoldLevel::Off, FoldLevel::Level(2)] {
+                    let mut app = app(dir.path(), text, cols, fold);
+                    check(&app, &format!("{name} at {cols}, fold {fold:?}"));
+                    app.set_raw(true);
+                    check(&app, &format!("{name} raw at {cols}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn charwise_text_maps_rows_reaching_past_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first cell wraps past the end of the second one, so the last
+        // byte is drawn neither on the first row nor on the last.
+        let text = "intro\n\n| a b c d e f g h i j k l m | zz |\n|---|---|\n";
+        let app = app(dir.path(), text, 16, FoldLevel::Off);
+        let hi = Cursor {
+            row: app.last_row(),
+            col: usize::MAX,
+        };
+        let got = app.char_text(Cursor::default(), hi);
+        assert_eq!(got, "intro\n\n| a b c d e f g h i j k l m | zz");
+    }
+
+    #[test]
+    fn charwise_text_of_blank_rows_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), "one\n\ntwo\n", 40, FoldLevel::Off);
+        let at = |row, col| Cursor { row, col };
+        assert_eq!(app.char_text(at(1, 0), at(1, usize::MAX)), "");
+        assert_eq!(app.char_text(at(1, 0), at(2, usize::MAX)), "two");
+        assert_eq!(app.char_text(at(0, 0), at(1, 0)), "one");
+        assert_eq!(app.char_text(at(9, 0), at(9, 5)), "");
     }
 }

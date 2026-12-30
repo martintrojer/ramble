@@ -102,6 +102,13 @@ impl SrcMap {
         }
     }
 
+    /// The segments drawn on `rows`, in screen order.
+    pub(crate) fn segments_in(&self, rows: Range<usize>) -> &[Segment] {
+        let lo = self.segments.partition_point(|s| s.span.row < rows.start);
+        let hi = self.segments.partition_point(|s| s.span.row < rows.end);
+        &self.segments[lo..hi.max(lo)]
+    }
+
     /// Segments overlapping `src`, in screen order. An empty range queries
     /// the byte at its start, as needed for links with empty labels.
     pub fn segments_for(&self, src: Range<usize>) -> impl Iterator<Item = &Segment> {

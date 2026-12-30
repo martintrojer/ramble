@@ -10,6 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ramble::app::{App, AppEvent, HelpLine, MdrootsOptions, StartOptions, StartTarget};
 use ramble::config::{Config, SidebarShow};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
 use tempfile::TempDir;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/zk");
@@ -756,4 +759,33 @@ fn k_on_a_comment_is_not_replaced_by_a_late_preview() {
     assert_eq!(app.hover_popup(), comment);
     app.pump_mdroots(Duration::from_millis(500));
     assert_eq!(app.hover_popup(), comment, "late preview dropped");
+}
+
+#[test]
+fn broken_links_are_muted_on_every_scrolled_screen() {
+    let (tree, cache) = notebook();
+    let text: String = (0..30)
+        .map(|i| format!("para {i}\n\n[gone{i}](gone{i}.md) and [ok{i}](b.md)\n\n"))
+        .collect();
+    write(&tree.path().join("many.md"), &text);
+    let mut app = open(tree.path(), cache.path(), "many.md");
+    pump_until(&mut app, "broken links", |a| a.broken_links().len() == 30);
+    let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..app.page().unwrap().rendered.lines.len() {
+        term.draw(|f| ramble::ui::draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..19 {
+            let row: String = (0..60).map(|x| buf[(x, y)].symbol()).collect();
+            let muted: String = (0..60)
+                .filter(|&x| buf[(x, y)].modifier.contains(Modifier::DIM))
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            let gone = row.split_whitespace().find(|w| w.starts_with("gone"));
+            assert_eq!(muted, gone.unwrap_or(""), "screen row {y}: {row}");
+            seen.extend(gone.map(str::to_string));
+        }
+        keys(&mut app, "j");
+    }
+    assert_eq!(seen.len(), 30);
 }
