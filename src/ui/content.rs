@@ -103,8 +103,8 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     }
     // The selection wins over the cursorline and search hits; the cursor
     // stays reversed on top.
-    for s in app.selection_spans() {
-        if !on_screen(s.row) || s.col_start as u16 >= area.width {
+    for s in app.selection_spans_in(top..bottom) {
+        if s.col_start >= area.width as usize {
             continue;
         }
         let w = (s.col_end.min(area.width as usize) - s.col_start) as u16;
