@@ -535,6 +535,7 @@ impl App {
         if self.mode == Mode::Comment {
             self.mode = Mode::Normal;
         }
+        self.review.line_rows.get_mut().clear();
         self.comment.take()
     }
 
