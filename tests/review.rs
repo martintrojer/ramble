@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use debrief_review::{Comment, Rev, Review, Side};
 use ramble::app::{
-    App, AppEvent, CommentBox, EMPTY_COMMENT, Effect, Exit, LaunchCommand, Mode, NO_MORE_REVIEW,
-    NO_REVIEW, NO_SOURCE_LINE, REVIEW_POLL, StartOptions, StartTarget,
+    App, AppEvent, CommentBox, EMPTY_COMMENT, Effect, Exit, FsEvent, LaunchCommand, Mode,
+    NO_MORE_REVIEW, NO_REVIEW, NO_SOURCE_LINE, REVIEW_POLL, StartOptions, StartTarget,
 };
 use ramble::config::{Config, SidebarMode, SidebarShow};
 use ratatui::Terminal;
@@ -1810,4 +1810,86 @@ fn q_when_the_batch_cannot_be_read_warns_and_q_bang_quits() {
     assert!(!app.should_quit(), "an unreadable batch never quits on q");
     app.execute("q!");
     assert!(app.should_quit());
+}
+
+#[cfg(unix)]
+#[test]
+fn tree_marks_follow_symlinks_and_only_mark_folders_above_a_comment() {
+    let repo = Repo::new();
+    let doc = repo.write("doc.md", DOC);
+    let b = repo.write("sub/deep/b.md", "# B\n");
+    repo.write("sub2/c.md", "# C\n");
+    std::os::unix::fs::symlink(&b, repo.root.join("alias.md")).unwrap();
+    std::os::unix::fs::symlink(repo.root.join("sub"), repo.root.join("link")).unwrap();
+    let app = repo.app(StartTarget::File(doc.clone()), config(None));
+    assert_eq!(app.file_marker(&b), None, "no comments");
+
+    repo.add("sub/deep/b.md", 1, 1);
+    let app = repo.app(StartTarget::File(doc), config(None));
+    let mark = |rel: &str| app.file_marker(&repo.root.join(rel));
+    for file in ["sub/deep/b.md", "alias.md", "link/deep/b.md"] {
+        assert_eq!(mark(file), Some(('●', Some(1))), "{file}");
+    }
+    for dir in ["sub", "sub/deep", "link"] {
+        assert_eq!(mark(dir), Some(('●', None)), "{dir}");
+    }
+    for none in ["sub2", "sub2/c.md", "doc.md", "gone"] {
+        assert_eq!(mark(none), None, "{none}");
+    }
+}
+
+/// Mapped rows are kept per layout: every re-layout and batch change must
+/// still move the gutter and the status preview.
+#[test]
+fn marked_rows_follow_relayouts_and_batch_changes() {
+    let repo = Repo::new();
+    let words = "word ".repeat(40);
+    let body = format!("# A\n\n{words}\n\n## B\n\nbravo\n\n## C\n\ncharlie\n");
+    repo.add("doc.md", 11, 11);
+    let mut app = repo.open("doc.md", &body);
+    let check = |app: &App, texts: &[&str]| {
+        let want: Vec<usize> = texts.iter().map(|t| row_of(app, t)).collect();
+        assert_eq!(app.review_marked_rows(), want);
+        assert_eq!(gutter_rows(app), want);
+    };
+    check(&app, &["charlie"]);
+
+    let before = row_of(&app, "charlie");
+    app.event(AppEvent::Resize(30, ROWS));
+    assert!(row_of(&app, "charlie") > before);
+    check(&app, &["charlie"]);
+
+    goto_text(&mut app, "bravo");
+    keys(&mut app, "za");
+    check(&app, &["charlie"]);
+    keys(&mut app, "za");
+    check(&app, &["charlie"]);
+
+    keys(&mut app, "gR");
+    assert!(app.raw());
+    check(&app, &["charlie"]);
+    keys(&mut app, "gR");
+
+    let path = repo.write("doc.md", &body.replace("bravo", "bravo\n\ndelta\n\necho"));
+    app.event(AppEvent::FsWatch(path, FsEvent::Changed));
+    // Line 11 is now `echo`.
+    check(&app, &["echo"]);
+
+    let tick = |app: &mut App, n: u32| app.tick(Instant::now() + REVIEW_POLL * n);
+    repo.add("doc.md", 7, 7);
+    tick(&mut app, 2);
+    let bravo = row_of(&app, "bravo");
+    assert!(app.review_marked_rows().contains(&bravo));
+
+    goto(&mut app, bravo);
+    assert_eq!(app.review_preview().as_deref(), Some("● note"));
+    let id = repo.comments().iter().find(|c| c.lines.0 == 7).unwrap().id;
+    repo.review().edit(id, "edited").unwrap();
+    tick(&mut app, 4);
+    assert_eq!(app.review_preview().as_deref(), Some("● edited"));
+
+    repo.review().remove_all(&[id]).unwrap();
+    tick(&mut app, 6);
+    assert_eq!(app.review_preview(), None);
+    check(&app, &["echo"]);
 }

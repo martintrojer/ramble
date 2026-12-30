@@ -3,8 +3,10 @@
 //! and mapped to rendered rows for the gutter, the file tree, the status
 //! line and `]r` / `[r`. Capture and the prompt live in `comment`.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use debrief_review::{Comment, Review};
@@ -55,15 +57,21 @@ impl Markers {
         self.files.is_empty()
     }
 
-    /// Marks for `path` (canonicalised first).
+    /// Marks for `path` (canonicalised first). No syscall with no marks.
     pub fn get(&self, path: &Path) -> Option<&FileMarks> {
+        if self.is_empty() {
+            return None;
+        }
         self.files.get(&canonical(path))
     }
 
     /// Whether any marked file lies under the folder `dir`.
     pub fn under(&self, dir: &Path) -> bool {
-        let dir = canonical(dir);
-        self.files.keys().any(|f| f.starts_with(&dir) && *f != dir)
+        !self.is_empty() && self.under_canonical(&canonical(dir))
+    }
+
+    fn under_canonical(&self, dir: &Path) -> bool {
+        self.files.keys().any(|f| f.starts_with(dir) && f != dir)
     }
 }
 
@@ -87,6 +95,9 @@ pub(super) fn short_commit(commit: &str) -> String {
     commit.chars().take(8).collect()
 }
 
+/// Rendered rows by 1-based inclusive source line range.
+type LineRows = HashMap<(usize, usize), Rc<[usize]>>;
+
 #[derive(Debug, Default)]
 pub(super) struct ReviewState {
     /// Cache dir override (tests); else `debrief_review::cache_dir()`.
@@ -99,6 +110,10 @@ pub(super) struct ReviewState {
     polled_at: Option<Instant>,
     /// Columns reserved for the gutter in the current layout (0 or 1).
     pub(super) gutter: u16,
+    /// [`App::rows_for_lines`] results for the current layout, by line
+    /// range; `rebuild_rows` clears it. Comments and markers are not
+    /// part of the key or the value, so batch changes leave it valid.
+    pub(super) line_rows: RefCell<LineRows>,
 }
 
 impl ReviewState {
@@ -289,10 +304,15 @@ impl App {
     /// Tree decoration for `path`: the marker and, for a file, its comment
     /// count; a folder holding marked files gets the marker alone.
     pub fn file_marker(&self, path: &Path) -> Option<(char, Option<usize>)> {
-        if let Some(m) = self.review.markers.get(path) {
+        let markers = &self.review.markers;
+        if markers.is_empty() {
+            return None;
+        }
+        let canon = canonical(path);
+        if let Some(m) = markers.files.get(&canon) {
             return Some((MARKER, Some(m.count)));
         }
-        (path.is_dir() && self.review.markers.under(path)).then_some((MARKER, None))
+        (markers.under_canonical(&canon) && path.is_dir()).then_some((MARKER, None))
     }
 
     /// Whether rendered `row` stands for source: drawn text, or a source
@@ -307,7 +327,7 @@ impl App {
 
     /// Rendered rows showing each line comment of the current file, in
     /// comment order; each list is sorted (see [`App::rows_for_lines`]).
-    fn review_rows(&self) -> Vec<Vec<usize>> {
+    fn review_rows(&self) -> Vec<Rc<[usize]>> {
         let Some(m) = self.current_marks() else {
             return Vec::new();
         };
@@ -321,7 +341,20 @@ impl App {
     /// segments). A range that reaches no row falls back to the last such
     /// row at or before its start line. Lines past the end of the file
     /// count as the last line; separator rows are never included.
-    pub(super) fn rows_for_lines(&self, (s, e): (usize, usize)) -> Vec<usize> {
+    /// Computed once per range and layout.
+    pub(super) fn rows_for_lines(&self, lines: (usize, usize)) -> Rc<[usize]> {
+        if let Some(rows) = self.review.line_rows.borrow().get(&lines) {
+            return rows.clone();
+        }
+        let rows: Rc<[usize]> = self.map_lines(lines).into();
+        self.review
+            .line_rows
+            .borrow_mut()
+            .insert(lines, rows.clone());
+        rows
+    }
+
+    fn map_lines(&self, (s, e): (usize, usize)) -> Vec<usize> {
         let Some(p) = &self.page else {
             return Vec::new();
         };
@@ -426,7 +459,11 @@ impl App {
 
     /// Every rendered row the gutter marks, sorted.
     pub fn review_marked_rows(&self) -> Vec<usize> {
-        let mut rows: Vec<usize> = self.review_rows().concat();
+        let mut rows: Vec<usize> = self
+            .review_rows()
+            .iter()
+            .flat_map(|r| r.iter().copied())
+            .collect();
         rows.sort_unstable();
         rows.dedup();
         rows

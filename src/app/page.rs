@@ -115,7 +115,9 @@ impl App {
         cols.min(self.config.render.max_width).max(1)
     }
 
+    /// Call after every change to the page's layout.
     pub(super) fn rebuild_rows(&mut self) {
+        self.review.line_rows.get_mut().clear();
         self.rows = match &self.page {
             None => Vec::new(),
             Some(p) => p.rendered.lines.iter().map(row_cells).collect(),

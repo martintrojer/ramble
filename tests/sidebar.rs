@@ -2041,3 +2041,52 @@ fn symlinked_folders_are_folders_and_other_links_are_files() {
     tree.expand(&linked);
     assert_eq!(names(&tree)[..2], ["Linked", "  t.md"]);
 }
+
+/// Only the shown tree rows are built: a scrolled list still draws the
+/// selection and review marks, and a click hits the row under the pointer.
+#[test]
+fn a_scrolled_tree_draws_marks_and_takes_clicks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for i in 0..40 {
+        write(&root, &format!("f{i:02}.md"), "# F\n");
+    }
+    let mut app = sized(
+        &root,
+        StartTarget::File(root.join("f00.md")),
+        config(SidebarMode::Files),
+        (80, 16),
+    );
+    let mut m = ramble::app::Markers::default();
+    m.files.insert(
+        ramble::app::canonical(&root.join("f38.md")),
+        ramble::app::FileMarks {
+            count: 2,
+            lines: vec![(1, 1)],
+        },
+    );
+    app.set_review_markers(m);
+    win(&mut app, 'h');
+    keys(&mut app, "G");
+    let rows: Vec<String> = screen(&app, 80, 16)[..15]
+        .iter()
+        .map(|r| side(r).trim_end().to_string())
+        .collect();
+    assert!(rows[14].ends_with("f39.md"), "{rows:?}");
+    assert!(rows[13].ends_with("f38.md ● 2"), "{rows:?}");
+    assert!(rows[1].ends_with("f26.md"), "{rows:?}");
+
+    app.event(AppEvent::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 4,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        std::time::Instant::now(),
+    ));
+    assert_eq!(
+        app.tree().unwrap().selected(),
+        Some(root.join("f28.md").as_path())
+    );
+}

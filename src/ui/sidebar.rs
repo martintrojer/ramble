@@ -106,14 +106,15 @@ fn list_skip(prev: usize, selected: Option<usize>, body: usize, len: usize) -> u
     }
 }
 
-/// Draw `rows` under `head`, scrolled from `prev` so `selected` is visible;
-/// returns where the items went (for mouse hit-testing).
-fn draw_list(
+/// Draw `total` rows under `head`, scrolled from `prev` so `selected` is
+/// visible; `row` builds only the ones shown. Returns where the items went
+/// (for mouse hit-testing).
+fn draw_list<'a>(
     frame: &mut Frame,
     (app, bar): (&App, &'static str),
     area: Rect,
-    head: Line,
-    rows: Vec<Line>,
+    head: Line<'a>,
+    (total, row): (usize, impl FnMut(usize) -> Line<'a>),
     cursor_bg: Color,
     (selected, prev): (Option<usize>, usize),
 ) -> ListArea {
@@ -121,16 +122,15 @@ fn draw_list(
         return ListArea::default();
     }
     let body = (area.height - 1) as usize;
-    let skip = list_skip(prev, selected, body, rows.len());
-    let shown = rows.len().saturating_sub(skip).min(body) as u16;
+    let skip = list_skip(prev, selected, body, total);
+    let shown = total.saturating_sub(skip).min(body) as u16;
     let list = ListArea {
         pane: area,
         items: Rect::new(area.x, area.y + 1, area.width, shown),
         skip,
     };
-    let total = rows.len();
     let mut lines = vec![head];
-    lines.extend(rows.into_iter().skip(skip).take(body));
+    lines.extend((skip..total).take(body).map(row));
     frame.render_widget(Paragraph::new(lines), area);
     let below_head = Rect::new(area.x, area.y + 1, area.width, body as u16);
     super::scrollbar::draw(frame, app, bar, below_head, total, skip);
@@ -152,32 +152,30 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) -> Option<ListArea> {
     let p = app.theme().palette;
     let width = area.width as usize;
     let open = app.sidebar_current_file();
-    let rows = items
-        .iter()
-        .map(|i| {
-            let (indent, arrow_col) = row_prefix(i.depth, width, ICON);
-            let (icon, style) = match (i.is_dir, i.expanded, i.markdown) {
-                (true, true, _) => ("▾ ", Style::new().fg(p.blue)),
-                (true, false, _) => ("▸ ", Style::new().fg(p.blue)),
-                (false, _, true) => ("  ", Style::new().fg(p.text)),
-                (false, _, false) => ("  ", Style::new().fg(p.muted)),
-            };
-            let lead = arrow_col + ICON;
-            let name_w = Span::raw(i.name.as_str()).width();
-            let mark = review_mark(p, app, &i.path, width.saturating_sub(lead), name_w);
-            let room = width.saturating_sub(lead + mark.width());
-            let text = format!("{}{icon}{}", " ".repeat(indent), clip_middle(&i.name, room));
-            let current = open.as_deref() == Some(i.path.as_path());
-            Line::from(vec![gutter(p, current), Span::styled(text, style), mark])
-        })
-        .collect();
+    let row = |n: usize| {
+        let i = &items[n];
+        let (indent, arrow_col) = row_prefix(i.depth, width, ICON);
+        let (icon, style) = match (i.is_dir, i.expanded, i.markdown) {
+            (true, true, _) => ("▾ ", Style::new().fg(p.blue)),
+            (true, false, _) => ("▸ ", Style::new().fg(p.blue)),
+            (false, _, true) => ("  ", Style::new().fg(p.text)),
+            (false, _, false) => ("  ", Style::new().fg(p.muted)),
+        };
+        let lead = arrow_col + ICON;
+        let name_w = Span::raw(i.name.as_str()).width();
+        let mark = review_mark(p, app, &i.path, width.saturating_sub(lead), name_w);
+        let room = width.saturating_sub(lead + mark.width());
+        let text = format!("{}{icon}{}", " ".repeat(indent), clip_middle(&i.name, room));
+        let current = open.as_deref() == Some(i.path.as_path());
+        Line::from(vec![gutter(p, current), Span::styled(text, style), mark])
+    };
     let focused = app.focus() == Focus::Files;
     Some(draw_list(
         frame,
         (app, "files"),
         area,
         title(p, files_title(app, tree, width), focused),
-        rows,
+        (items.len(), row),
         p.cursor_bg,
         (
             tree.selected_index(&items),
@@ -229,7 +227,7 @@ fn review_mark(
 fn draw_outline(frame: &mut Frame, app: &App, area: Rect) -> Option<ListArea> {
     let p = app.theme().palette;
     let width = area.width as usize;
-    let rows = app
+    let rows: Vec<Line> = app
         .outline()
         .into_iter()
         .map(|o| {
@@ -250,7 +248,7 @@ fn draw_outline(frame: &mut Frame, app: &App, area: Rect) -> Option<ListArea> {
         (app, "outline"),
         area,
         title(p, clip_end(OUTLINE_TITLE, width), focused),
-        rows,
+        (rows.len(), |n: usize| rows[n].clone()),
         p.cursor_bg,
         (app.outline_selected(), app.sidebar_list_top(Focus::Outline)),
     ))
