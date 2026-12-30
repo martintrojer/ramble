@@ -7,15 +7,18 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event,
+    Event, MouseEventKind,
 };
 use ratatui::DefaultTerminal;
 
-use super::{App, AppEvent, StartOptions};
+use super::{App, AppEvent, Focus, Hit, Mode, StartOptions};
 use crate::ui;
 
 /// How long one loop iteration waits for terminal input.
 const POLL: Duration = Duration::from_millis(100);
+const HEARTBEAT: Duration = Duration::from_secs(1);
+const BATCH_LIMIT: usize = 32;
+const BATCH_TIME: Duration = Duration::from_millis(16);
 
 /// Run the TUI until the user quits; `line` (`--line`) puts the cursor on
 /// that source line of the opened file, and `follow` (`--follow`) listens
@@ -135,36 +138,128 @@ fn event_loop(
         app.follow_start();
     }
     let mut title = None;
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
+    let mut stashed = None;
     while !app.should_quit() {
         update_title(app, &mut title)?;
         if app.effect_suspends() {
             suspend_and_run(terminal, mouse, || app.run_pending_effect())?;
             title = None; // the command may have set its own title
+            dirty = true;
         } else if app.pending_effect().is_some() {
             app.run_pending_effect();
+            dirty = true;
         }
         if app.take_clear_request() {
             terminal.clear()?;
+            dirty = true;
         }
-        terminal.draw(|f| ui::draw(f, app))?;
-        if event::poll(POLL)? {
-            match event::read()? {
-                Event::Key(key) => app.event(AppEvent::Key(key)),
-                Event::Resize(cols, rows) => app.event(AppEvent::Resize(cols, rows)),
-                Event::Mouse(m) => app.event(AppEvent::Mouse(m, Instant::now())),
-                Event::Paste(text) => app.event(AppEvent::Paste(text)),
-                _ => {}
-            }
+        if dirty
+            || redraw_due(
+                app.lsp_spinning(),
+                app.scrollbars().needs_redraw(),
+                last_draw.elapsed(),
+            )
+        {
+            terminal.draw(|f| ui::draw(f, app))?;
+            last_draw = Instant::now();
+            dirty = false;
+        }
+        let mut input = stashed.take();
+        if input.is_none() && event::poll(POLL)? {
+            input = Some(event::read()?);
+        }
+        if let Some(input) = input {
+            let (changed, next) = terminal_burst(app, input)?;
+            dirty |= changed;
+            stashed = next;
         }
         for ev in coalesce_fs_events(rx.try_iter().collect()) {
             app.event(ev);
+            dirty = true;
         }
-        app.pump_lsp(Duration::ZERO);
-        app.pump_mdroots(Duration::ZERO);
-        app.tick(Instant::now());
+        dirty |= app.pump_lsp(Duration::ZERO) > 0;
+        dirty |= app.pump_mdroots(Duration::ZERO) > 0;
+        dirty |= app.tick(Instant::now());
         write_terminal_output(app, &mut std::io::stdout())?;
     }
     Ok(())
+}
+
+fn redraw_due(spinning: bool, scrollbar: bool, since_draw: Duration) -> bool {
+    spinning || scrollbar || since_draw >= HEARTBEAT
+}
+
+fn terminal_burst(app: &mut App, first: Event) -> std::io::Result<(bool, Option<Event>)> {
+    let started = Instant::now();
+    let mut current = first;
+    let mut count = 0;
+    let mut dirty = false;
+    loop {
+        let previous = can_batch(app, &current).then(|| current.clone());
+        dirty |= handle_terminal_event(app, current);
+        count += 1;
+        let Some(previous) = previous.filter(|ev| can_batch(app, ev)) else {
+            return Ok((dirty, None));
+        };
+        // With use-dev-tty, crossterm may skip the read at zero timeout.
+        if !batch_open(app, count, started.elapsed()) || !event::poll(Duration::from_millis(1))? {
+            return Ok((dirty, None));
+        }
+        current = event::read()?;
+        if !same_batch_event(&previous, &current) || !batch_open(app, count, started.elapsed()) {
+            return Ok((dirty, Some(current)));
+        }
+    }
+}
+
+fn batch_open(app: &App, count: usize, elapsed: Duration) -> bool {
+    count < BATCH_LIMIT
+        && elapsed < BATCH_TIME
+        && !app.should_quit()
+        && app.pending_effect().is_none()
+        && !app.clear_request
+}
+
+fn can_batch(app: &App, event: &Event) -> bool {
+    matches!(app.mode(), Mode::Normal | Mode::Visual(_))
+        && match event {
+            Event::Key(_) => app.focus() == Focus::Content,
+            Event::Mouse(m)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                ) =>
+            {
+                app.hover_popup().is_none()
+                    && matches!(app.hit(m.column, m.row), Hit::Text { .. } | Hit::Gutter)
+            }
+            _ => false,
+        }
+}
+
+fn same_batch_event(previous: &Event, next: &Event) -> bool {
+    match (previous, next) {
+        // KeyEvent equality normalizes case and Shift.
+        (Event::Key(a), Event::Key(b)) => {
+            (a.code, a.modifiers, a.kind, a.state) == (b.code, b.modifiers, b.kind, b.state)
+        }
+        (Event::Mouse(a), Event::Mouse(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn handle_terminal_event(app: &mut App, event: Event) -> bool {
+    let event = match event {
+        Event::Key(key) => AppEvent::Key(key),
+        Event::Resize(cols, rows) => AppEvent::Resize(cols, rows),
+        Event::Mouse(m) if m.kind != MouseEventKind::Moved => AppEvent::Mouse(m, Instant::now()),
+        Event::Paste(text) => AppEvent::Paste(text),
+        _ => return false,
+    };
+    app.event(event);
+    true
 }
 
 /// Within each run of consecutive [`AppEvent::FsWatch`] events, keep only
@@ -219,7 +314,113 @@ pub fn suspend_and_run<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{FsEvent, StartOptions, StartTarget};
+    use crate::app::{CLUE_DELAY, Effect, FsEvent, Layout, StartOptions, StartTarget};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+    use ratatui::layout::Rect;
+
+    fn test_app(dir: &tempfile::TempDir) -> App {
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "# A\n").unwrap();
+        App::new(
+            StartOptions {
+                target: StartTarget::File(path),
+                tree_root: dir.path().to_path_buf(),
+                config: crate::config::Config {
+                    lsp: crate::config::LspConfig { server: vec![] },
+                    ..Default::default()
+                },
+                review_cache: None,
+                mdroots: crate::app::MdrootsOptions::memory(),
+            },
+            (40, 10),
+        )
+        .unwrap()
+    }
+
+    fn key(c: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn only_identical_keys_and_page_wheels_can_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.set_layout(Layout {
+            gutter: Some(Rect::new(4, 0, 1, 9)),
+            text: Some(Rect::new(5, 0, 35, 9)),
+            ..Layout::default()
+        });
+        let wheel = mouse(MouseEventKind::ScrollDown, 5);
+        assert!(can_batch(&app, &key('j')));
+        assert!(can_batch(&app, &wheel));
+        assert!(can_batch(&app, &mouse(MouseEventKind::ScrollDown, 4)));
+        assert!(!can_batch(&app, &mouse(MouseEventKind::ScrollDown, 3)));
+        assert!(!can_batch(&app, &mouse(MouseEventKind::Moved, 5)));
+        assert!(same_batch_event(&wheel, &wheel));
+        assert!(!same_batch_event(
+            &wheel,
+            &mouse(MouseEventKind::ScrollDown, 6)
+        ));
+        assert!(!same_batch_event(
+            &wheel,
+            &mouse(MouseEventKind::ScrollUp, 5)
+        ));
+        assert!(same_batch_event(&key('j'), &key('j')));
+        assert!(!same_batch_event(&key('j'), &key('k')));
+        let shifted = Event::Key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+        assert!(!same_batch_event(&key('J'), &shifted));
+        app.set_hover_popup("hover".into());
+        assert!(!can_batch(&app, &wheel));
+        handle_terminal_event(&mut app, key('/'));
+        assert!(!can_batch(&app, &key('j')));
+    }
+
+    #[test]
+    fn bounds_and_pending_terminal_actions_stop_batching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        assert!(batch_open(&app, 31, Duration::from_millis(15)));
+        assert!(!batch_open(&app, 32, Duration::ZERO));
+        assert!(!batch_open(&app, 1, Duration::from_millis(16)));
+        app.pending_effect = Some(Effect::SendReview);
+        assert!(!batch_open(&app, 1, Duration::ZERO));
+        app.pending_effect = None;
+        app.clear_request = true;
+        assert!(!batch_open(&app, 1, Duration::ZERO));
+        app.clear_request = false;
+        handle_terminal_event(&mut app, key('q'));
+        assert!(!batch_open(&app, 1, Duration::ZERO));
+    }
+
+    #[test]
+    fn redraw_ignores_motion_but_catches_a_new_clue_and_timed_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        assert!(!handle_terminal_event(
+            &mut app,
+            mouse(MouseEventKind::Moved, 5)
+        ));
+        assert!(!handle_terminal_event(&mut app, Event::FocusGained));
+        assert!(handle_terminal_event(&mut app, key('g')));
+        let now = Instant::now();
+        assert!(!app.tick(now));
+        assert!(app.tick(now + CLUE_DELAY));
+        assert!(app.clue_visible());
+        assert!(!app.tick(now + CLUE_DELAY * 2));
+        assert!(!redraw_due(false, false, Duration::from_millis(999)));
+        assert!(redraw_due(false, false, Duration::from_secs(1)));
+        assert!(redraw_due(true, false, Duration::ZERO));
+        assert!(redraw_due(false, true, Duration::ZERO));
+    }
 
     #[test]
     fn mouse_capture_follows_the_config_and_paste_is_always_bracketed() {
@@ -291,21 +492,7 @@ mod tests {
     fn yank_reaches_the_terminal_as_osc52() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
-        std::fs::write(&path, "# A\n").unwrap();
-        let mut app = App::new(
-            StartOptions {
-                target: StartTarget::File(path.clone()),
-                tree_root: dir.path().to_path_buf(),
-                config: crate::config::Config {
-                    lsp: crate::config::LspConfig { server: vec![] },
-                    ..Default::default()
-                },
-                review_cache: None,
-                mdroots: crate::app::MdrootsOptions::memory(),
-            },
-            (40, 10),
-        )
-        .unwrap();
+        let mut app = test_app(&dir);
         app.yank();
         let mut out = Vec::new();
         write_terminal_output(&mut app, &mut out).unwrap();

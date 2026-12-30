@@ -3,6 +3,8 @@
 //! rex, the move continues into the multiplexer's pane there (`tmux
 //! select-pane`, `rex focus`), as vim-tmux-navigator does.
 
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,8 +17,53 @@ use super::{App, Focus};
 pub use debrief_follow::Dir;
 use debrief_follow::Mux;
 
-/// How long the multiplexer hand-off may hold up the UI.
+/// How long to wait for a multiplexer command before reaping it in the background.
 pub const MUX_WAIT: Duration = Duration::from_millis(200);
+
+/// The lazily started worker for focus hand-offs.
+#[derive(Default)]
+pub(super) struct PaneFocus(Option<(SyncSender<LaunchCommand>, JoinHandle<()>)>);
+
+impl PaneFocus {
+    fn dispatch(&mut self, cmd: LaunchCommand) {
+        if self.0.is_none() {
+            let Ok(worker) = Self::start(|cmd| {
+                let _ = spawn_capped(cmd);
+            }) else {
+                return;
+            };
+            *self = worker;
+        }
+        let _ = self.try_send(cmd);
+    }
+
+    fn start(mut run: impl FnMut(&LaunchCommand) + Send + 'static) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let worker = thread::Builder::new()
+            .name("pane-focus".into())
+            .spawn(move || {
+                for cmd in rx {
+                    run(&cmd);
+                }
+            })?;
+        Ok(Self(Some((tx, worker))))
+    }
+
+    fn try_send(&self, cmd: LaunchCommand) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(tx, _)| tx.try_send(cmd).is_ok())
+    }
+}
+
+impl Drop for PaneFocus {
+    fn drop(&mut self) {
+        if let Some((tx, worker)) = self.0.take() {
+            drop(tx);
+            let _ = worker.join();
+        }
+    }
+}
 
 /// The command that moves `mux`'s focus toward `dir`.
 pub fn focus_command(mux: &Mux, dir: Dir) -> LaunchCommand {
@@ -56,7 +103,12 @@ impl App {
         {
             // Failure (no pane there, the multiplexer gone) is not ours
             // to report.
-            let _ = (self.pane_runner)(&focus_command(&mux, dir));
+            let cmd = focus_command(&mux, dir);
+            if let Some(worker) = &mut self.pane_focus {
+                worker.dispatch(cmd);
+            } else {
+                let _ = (self.pane_runner)(&cmd);
+            }
             return;
         }
         self.sidebar_action(a);
@@ -125,6 +177,7 @@ pub fn spawn_capped(cmd: &LaunchCommand) -> anyhow::Result<Exit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn cmd(argv: &[&str]) -> LaunchCommand {
         LaunchCommand {
@@ -132,6 +185,46 @@ mod tests {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: ".".into(),
         }
+    }
+
+    #[test]
+    fn pane_focus_queues_without_waiting_and_drains_in_order() {
+        let (started, running) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        let (dropping, drop_started) = mpsc::channel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let worker_seen = Arc::clone(&seen);
+        let timeout = Duration::from_secs(3);
+        let worker = PaneFocus::start(move |cmd| {
+            let label = &cmd.argv[0];
+            if label == "first" {
+                started.send(()).unwrap();
+                paused.recv_timeout(timeout).unwrap();
+            }
+            worker_seen.lock().unwrap().push(label.clone());
+        })
+        .unwrap();
+        assert!(worker.try_send(cmd(&["first"])));
+        running.recv_timeout(timeout).unwrap();
+        for label in ["a", "b", "c", "d"] {
+            assert!(worker.try_send(cmd(&[label])));
+        }
+        assert!(!worker.try_send(cmd(&["overflow"])));
+        let (finished, done) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            dropping.send(()).unwrap();
+            drop(worker);
+            finished.send(()).unwrap();
+        });
+        drop_started.recv_timeout(timeout).unwrap();
+        // Drop must stay blocked while the first command is still paused.
+        assert_eq!(
+            done.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        dropper.join().unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["first", "a", "b", "c", "d"]);
     }
 
     #[test]

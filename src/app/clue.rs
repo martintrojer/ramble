@@ -81,8 +81,9 @@ impl App {
         }
     }
 
-    /// Called from [`App::tick`]: open the box once the pause is long enough.
-    pub(super) fn clue_tick(&mut self, now: Instant) {
+    /// Open the box once the pause is long enough and report when it opens.
+    pub(super) fn clue_tick(&mut self, now: Instant) -> bool {
+        let was_shown = self.clue.shown;
         if !self.clue_active() {
             self.clue = ClueState::default();
         } else if let Some(since) = self.clue.since
@@ -90,6 +91,7 @@ impl App {
         {
             self.clue.shown = true;
         }
+        !was_shown && self.clue.shown
     }
 
     /// Whether the clue box is drawn now.

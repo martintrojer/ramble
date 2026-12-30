@@ -1,7 +1,6 @@
 //! Auto-hiding vertical scrollbars: ratatui's [`Scrollbar`], styled like
 //! pi's (the thumb alone: no arrows, no track), on the right edge of a
-//! long list, shown for [`SHOW_FOR`] after its offset moves. The event
-//! loop redraws at least every 100 ms, so a bar hides on its own.
+//! long list, shown for [`SHOW_FOR`] after its offset moves.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,6 +37,14 @@ impl Scrollbars {
         self.0.borrow_mut().0 += 1;
     }
 
+    /// Keep drawing while the last frame showed a bar, including the
+    /// frame that erases it after its timeout.
+    pub(crate) fn needs_redraw(&self) -> bool {
+        let (frame, map) = &*self.0.borrow();
+        map.values()
+            .any(|seen| seen.frame == *frame && seen.moved.is_some())
+    }
+
     /// Record list `key` at offset `pos` of `total` rows; whether its bar
     /// shows at `now`. Only a move of a list drawn last frame with the
     /// same length is a scroll: a list's first frame (an overlay opening,
@@ -65,8 +72,9 @@ impl Scrollbars {
             }
             _ => None,
         };
-        map.get_mut(key).expect("just inserted").moved = moved;
-        moved.is_some_and(|t| now.duration_since(t) < SHOW_FOR)
+        let live = moved.filter(|&t| now.duration_since(t) < SHOW_FOR);
+        map.get_mut(key).expect("just inserted").moved = live;
+        live.is_some()
     }
 }
 
@@ -116,11 +124,15 @@ mod tests {
             bars.visible("l", pos, 50, at)
         };
         assert!(!frame(0, t), "first sight is not a scroll");
+        assert!(!bars.needs_redraw());
         assert!(!frame(0, t + SHOW_FOR), "no move");
         let t1 = t + SHOW_FOR;
         assert!(frame(3, t1), "scrolled");
+        assert!(bars.needs_redraw());
         assert!(frame(3, t1 + SHOW_FOR / 2), "still fresh");
+        assert!(bars.needs_redraw(), "schedule the frame that erases it");
         assert!(!frame(3, t1 + SHOW_FOR), "expired");
+        assert!(!bars.needs_redraw(), "the expiry frame erased it");
     }
 
     #[test]
