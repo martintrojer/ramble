@@ -98,7 +98,7 @@ fn box_width(pane_w: u16) -> u16 {
 /// The box's height for `d`'s text in a pane `pane_w` wide: the wrapped
 /// rows up to [`BOX_ROWS`], and the border.
 fn box_height(d: &Draft, pane_w: u16) -> u16 {
-    let rows = d.text.rows(wrap_width(box_width(pane_w))).len();
+    let rows = d.text.wrapped_rows(wrap_width(box_width(pane_w))).len();
     rows.min(BOX_ROWS) as u16 + 2
 }
 
@@ -355,7 +355,7 @@ impl App {
         }
         let w = box_width(pane.width);
         let wrap = wrap_width(w);
-        let rows = d.text.rows(wrap);
+        let rows = d.text.wrapped_rows(wrap);
         let want = box_height(d, pane.width);
         let scroll = self.scroll() as i64;
         let (lo, hi) = (r0 as i64 - scroll, r1 as i64 - scroll);

@@ -14,11 +14,12 @@
 //! lines hard-wrapped at a display width (not word-wrapped); Up/Down move
 //! by row and keep the column they started from.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 /// One editing key.
@@ -76,7 +77,7 @@ impl Edit {
 }
 
 /// Text with a cursor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct TextBox {
     text: String,
     /// Byte offset, on a grapheme boundary.
@@ -85,7 +86,27 @@ pub struct TextBox {
     goal_col: Option<usize>,
     /// The first byte the one-line view shows (see [`TextBox::line_view`]).
     scroll: Cell<usize>,
+    revision: u64,
+    wrapped_rows: RefCell<Option<WrappedRows>>,
 }
+
+#[derive(Debug, Clone)]
+struct WrappedRows {
+    revision: u64,
+    width: usize,
+    rows: Arc<[Range<usize>]>,
+}
+
+impl PartialEq for TextBox {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.cursor == other.cursor
+            && self.goal_col == other.goal_col
+            && self.scroll == other.scroll
+    }
+}
+
+impl Eq for TextBox {}
 
 impl TextBox {
     pub fn new() -> Self {
@@ -150,6 +171,7 @@ impl TextBox {
     /// (a combining mark, ZWJ, regional indicators, Hangul jamo), and the
     /// text before the cursor stays before it.
     fn edited(&mut self, at: usize) {
+        self.revision = self.revision.wrapping_add(1);
         self.cursor = ceil_boundary(&self.text, at);
         self.goal_col = None;
     }
@@ -252,6 +274,19 @@ impl TextBox {
     /// The rows at wrap width `width` (0: no wrap), as byte ranges of the
     /// text without their newline. An empty text has one empty row.
     pub fn rows(&self, width: usize) -> Vec<Range<usize>> {
+        self.wrapped_rows(width).to_vec()
+    }
+
+    /// Share a single layout with callers that only read the row ranges.
+    pub(crate) fn wrapped_rows(&self, width: usize) -> Arc<[Range<usize>]> {
+        let mut cache = self.wrapped_rows.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && cached.revision == self.revision
+            && cached.width == width
+        {
+            return Arc::clone(&cached.rows);
+        }
+
         let mut rows = Vec::new();
         let mut start = 0;
         for line in self.text.split('\n') {
@@ -261,6 +296,12 @@ impl TextBox {
             }
             start += 1;
         }
+        let rows: Arc<[_]> = rows.into();
+        *cache = Some(WrappedRows {
+            revision: self.revision,
+            width,
+            rows: Arc::clone(&rows),
+        });
         rows
     }
 
@@ -269,7 +310,7 @@ impl TextBox {
     /// equals `width` only at the end of a full last row of a line: leave a
     /// spare cell for it.
     pub fn cursor_cell(&self, width: usize) -> (usize, usize) {
-        let rows = self.rows(width);
+        let rows = self.wrapped_rows(width);
         let row = cursor_row(&rows, self.cursor);
         (row, self.text[rows[row].start..self.cursor].width())
     }
@@ -308,7 +349,7 @@ impl TextBox {
 
     /// Up/Down by displayed row, after tuicr's `move_comment_cursor`.
     fn vertical(&mut self, width: usize, down: bool) {
-        let rows = self.rows(width);
+        let rows = self.wrapped_rows(width);
         let current = cursor_row(&rows, self.cursor);
         let target = if down {
             current.checked_add(1)
@@ -370,39 +411,53 @@ pub fn wrap_segments(line: &str, width: usize) -> Vec<&str> {
     segs
 }
 
+/// Clamp to the string and round an interior UTF-8 byte down to its char.
+fn char_floor(s: &str, at: usize) -> usize {
+    let mut at = at.min(s.len());
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 /// The last grapheme boundary at or before `at`.
 fn floor_boundary(s: &str, at: usize) -> usize {
-    let at = at.min(s.len());
-    s.grapheme_indices(true)
-        .map(|(i, _)| i)
-        .chain(std::iter::once(s.len()))
-        .take_while(|&i| i <= at)
-        .last()
-        .unwrap_or(0)
+    let at = char_floor(s, at);
+    let mut cursor = GraphemeCursor::new(at, s.len(), true);
+    if cursor.is_boundary(s, 0).unwrap() {
+        at
+    } else {
+        cursor.prev_boundary(s, 0).unwrap().unwrap_or(0)
+    }
 }
 
 /// The first grapheme boundary at or after `at`.
 fn ceil_boundary(s: &str, at: usize) -> usize {
-    s.grapheme_indices(true)
-        .map(|(i, _)| i)
-        .find(|&i| i >= at)
-        .unwrap_or(s.len())
+    let from = char_floor(s, at);
+    let mut cursor = GraphemeCursor::new(from, s.len(), true);
+    if from == at && cursor.is_boundary(s, 0).unwrap() {
+        from
+    } else {
+        cursor.next_boundary(s, 0).unwrap().unwrap_or(s.len())
+    }
 }
 
 /// The grapheme boundary before `at` (0 at the start).
 fn prev_boundary(s: &str, at: usize) -> usize {
-    s.grapheme_indices(true)
-        .map(|(i, _)| i)
-        .take_while(|&i| i < at)
-        .last()
+    if at > s.len() || !s.is_char_boundary(at) {
+        return floor_boundary(s, at);
+    }
+    GraphemeCursor::new(at, s.len(), true)
+        .prev_boundary(s, 0)
+        .unwrap()
         .unwrap_or(0)
 }
 
 /// The grapheme boundary after `at` (the length at the end).
 fn next_boundary(s: &str, at: usize) -> usize {
-    s.grapheme_indices(true)
-        .map(|(i, g)| i + g.len())
-        .find(|&e| e > at)
+    GraphemeCursor::new(char_floor(s, at), s.len(), true)
+        .next_boundary(s, 0)
+        .unwrap()
         .unwrap_or(s.len())
 }
 
@@ -422,16 +477,16 @@ fn is_space(g: &str) -> bool {
 /// Where `C-w` deletes back to: over whitespace graphemes, then over
 /// non-whitespace ones.
 fn word_back_start(s: &str, at: usize) -> usize {
-    let before: Vec<_> = s
-        .grapheme_indices(true)
-        .take_while(|&(i, _)| i < at)
-        .collect();
-    let mut gs = before.into_iter().rev().peekable();
+    let mut cursor = GraphemeCursor::new(at, s.len(), true);
     let mut start = at;
-    for space in [true, false] {
-        while let Some((i, _)) = gs.next_if(|&(_, g)| is_space(g) == space) {
-            start = i;
+    let mut in_word = false;
+    while let Some(prev) = cursor.prev_boundary(s, 0).unwrap() {
+        let space = is_space(&s[prev..start]);
+        if in_word && space {
+            break;
         }
+        in_word |= !space;
+        start = prev;
     }
     start
 }
@@ -514,6 +569,101 @@ mod tests {
         assert_eq!(key(KeyCode::Enter, n), None);
         assert_eq!(key(KeyCode::Esc, n), None);
         assert_eq!(key(KeyCode::Tab, n), None);
+    }
+
+    #[test]
+    fn boundaries_match_forward_graphemes_at_every_byte() {
+        let check = |s: &str| {
+            let graphemes: Vec<_> = s.grapheme_indices(true).collect();
+            let starts: Vec<_> = graphemes.iter().map(|&(i, _)| i).chain([s.len()]).collect();
+            for at in 0..=s.len() + 1 {
+                let before = starts.partition_point(|&i| i < at);
+                let through = starts.partition_point(|&i| i <= at);
+                assert_eq!(floor_boundary(s, at), starts[through - 1], "{s:?} at {at}");
+                assert_eq!(
+                    ceil_boundary(s, at),
+                    starts.get(before).copied().unwrap_or(s.len()),
+                    "{s:?} at {at}"
+                );
+                assert_eq!(
+                    prev_boundary(s, at),
+                    starts[before.saturating_sub(1)],
+                    "{s:?} at {at}"
+                );
+                assert_eq!(
+                    next_boundary(s, at),
+                    starts.get(through).copied().unwrap_or(s.len()),
+                    "{s:?} at {at}"
+                );
+            }
+
+            for (i, &at) in starts.iter().enumerate() {
+                let mut prior = graphemes[..i].iter().rev().peekable();
+                let mut expected = at;
+                for space in [true, false] {
+                    while let Some(&(start, _)) =
+                        prior.next_if(|&&(_, g)| g.chars().next().unwrap().is_whitespace() == space)
+                    {
+                        expected = start;
+                    }
+                }
+                assert_eq!(word_back_start(s, at), expected, "{s:?} at {at}");
+            }
+        };
+
+        for s in [
+            "",
+            "a\r\nb",
+            "a🇺🇸🇬🇧🇪 🇮🇪🇫",
+            "👩🏽‍💻👩\u{301}‍💻",
+            "a\u{301}\u{301} \u{301}b",
+            "각가",
+            "क्\u{093c}ष्क ख्‍ष",
+            "a\u{0600}\u{0600}ب",
+        ] {
+            check(s);
+        }
+
+        let pieces = [
+            "a",
+            " ",
+            "\n",
+            "\r",
+            " \u{301}",
+            "\u{301}",
+            "\u{093c}",
+            "\u{200d}",
+            "\u{0600}",
+            "🇺",
+            "🇸",
+            "🇺🇸🇬🇧🇪",
+            "👩",
+            "💻",
+            "🏽",
+            "ᄀ",
+            "ᅡ",
+            "ᆨ",
+            "क",
+            "्",
+            "ष",
+            "क्ष",
+            "क्\u{301}",
+            "क्\u{093c}",
+            "ा",
+        ];
+        // A fixed seed makes failures reproducible and keeps both copies dependency-free.
+        let mut seed = 1_u64;
+        for _ in 0..1_000 {
+            let s: String = (0..20)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    pieces[seed as usize % pieces.len()]
+                })
+                .collect();
+            check(&s);
+        }
     }
 
     #[test]
@@ -709,12 +859,81 @@ mod tests {
         assert_eq!(wrap_segments("abcdef", 0), ["abcdef"]);
         assert_eq!(wrap_segments("abc", 3), ["abc"]);
         assert_eq!(wrap_segments("abcdefg", 3), ["abc", "def", "g"]);
+        assert_eq!(wrap_segments("لا", 1), ["لا"]);
         // Wide graphemes take two cells and never split.
         assert_eq!(wrap_segments("좋아요", 4), ["좋아", "요"]);
         assert_eq!(wrap_segments("a좋아", 4), ["a좋", "아"]);
         assert_eq!(wrap_segments("좋x", 1), ["좋", "x"]);
         assert_eq!(wrap_segments("🇸🇪🇸🇪", 3), ["🇸🇪", "🇸🇪"]);
         assert_eq!(wrap_segments("", 3), [""]);
+    }
+
+    #[test]
+    fn wrapped_rows_are_reused_across_cursor_motions() {
+        let mut t = tb("ab|cde\nxyz");
+        let rows = t.wrapped_rows(3);
+        assert_eq!(t, tb("ab|cde\nxyz"), "caching preserves equality");
+        for motion in [
+            Edit::Left,
+            Edit::Right,
+            Edit::WordLeft,
+            Edit::WordRight,
+            Edit::Home,
+            Edit::End,
+            Edit::Up,
+            Edit::Down,
+        ] {
+            t.apply(motion, 3);
+            t.cursor_cell(3);
+            assert!(
+                std::sync::Arc::ptr_eq(&t.wrapped_rows(3), &rows),
+                "{motion:?}"
+            );
+        }
+        let narrower = t.wrapped_rows(2);
+        assert!(!std::sync::Arc::ptr_eq(&narrower, &rows));
+        assert_eq!(&*narrower, [0..2, 2..4, 4..5, 6..8, 8..9]);
+        assert!(std::sync::Arc::ptr_eq(&t.wrapped_rows(2), &narrower));
+    }
+
+    #[test]
+    fn every_text_mutator_invalidates_wrapped_rows() {
+        type EditCase = (&'static str, fn(&mut TextBox), &'static [&'static str]);
+        let cases: &[EditCase] = &[
+            ("insert", |t| t.insert('!'), &["ab ", "cd!", "ef", "👩‍💻"]),
+            (
+                "insert_str",
+                |t| t.insert_str("X\n"),
+                &["ab ", "cdX", "ef", "👩‍💻"],
+            ),
+            (
+                "insert_line",
+                |t| t.insert_line("X\t"),
+                &["ab ", "cdX", " ef", "👩‍💻"],
+            ),
+            ("backspace", TextBox::backspace, &["ab ", "cef", "👩‍💻"]),
+            ("delete", TextBox::delete, &["ab ", "cdf", "👩‍💻"]),
+            (
+                "delete_word_back",
+                TextBox::delete_word_back,
+                &["ab ", "ef", "👩‍💻"],
+            ),
+            (
+                "delete_to_line_start",
+                TextBox::delete_to_line_start,
+                &["ef", "👩‍💻"],
+            ),
+            ("clear", TextBox::clear, &[""]),
+        ];
+        for &(name, edit, expected) in cases {
+            let mut t = tb("ab cd|ef\n👩‍💻");
+            let before = t.wrapped_rows(3);
+            edit(&mut t);
+            let after = t.wrapped_rows(3);
+            assert!(!std::sync::Arc::ptr_eq(&before, &after), "{name}");
+            let text: Vec<_> = after.iter().map(|row| &t.text()[row.clone()]).collect();
+            assert_eq!(text, expected, "{name}");
+        }
     }
 
     #[test]
