@@ -348,6 +348,41 @@ fn selection_is_drawn_and_wins_on_the_cursor_row() {
 }
 
 #[test]
+fn selection_draws_visible_charwise_and_blockwise_rows_with_an_offscreen_anchor() {
+    for kind in [VisualKind::Char, VisualKind::Block] {
+        let (_d, mut app, _c) = app_src(&"abcdefgh\n".repeat(40));
+        keys(&mut app, "gR4l");
+        match kind {
+            VisualKind::Char => keys(&mut app, "v"),
+            VisualKind::Block => send(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL),
+            VisualKind::Line => unreachable!(),
+        }
+        keys(&mut app, "G0l");
+        assert_eq!(app.mode(), Mode::Visual(kind));
+        assert!(app.scroll() > 0, "anchor is above the viewport");
+        let last_y = (app.cursor().row - app.scroll()) as u16;
+        let mut term = Terminal::new(TestBackend::new(COLS, ROWS)).unwrap();
+        term.draw(|f| ramble::ui::draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let selected = |x, y| buf[(x, y)].bg == app.theme().palette.selection_bg;
+        match kind {
+            VisualKind::Char => {
+                assert!(selected(0, 0) && selected(7, 0), "complete interior row");
+                assert!(
+                    selected(0, last_y) && !selected(2, last_y),
+                    "trimmed last row"
+                );
+            }
+            VisualKind::Block => {
+                assert!(!selected(0, 0) && selected(1, 0), "cursor column");
+                assert!(selected(4, 0) && !selected(5, 0), "offscreen anchor column");
+            }
+            VisualKind::Line => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn selection_wins_over_search_hits() {
     let (_d, mut app, _c) = app();
     keys(&mut app, "/para");

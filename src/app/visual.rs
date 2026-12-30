@@ -718,10 +718,9 @@ impl App {
         range.map_or_else(String::new, |r| p.doc.source[r].to_string())
     }
 
-    /// 1-based inclusive source lines rows `lo..=hi` were drawn from: the
-    /// segments' bytes, and with `anchors` also rows with a source anchor
-    /// but no segments (blank code lines, empty raw lines). `None` when no
-    /// row has source.
+    /// 1-based inclusive source lines represented by rows `lo..=hi`.
+    /// Comments (`anchors`) include blank rows with a source anchor. Linewise
+    /// yanks expand folded headings through their section bodies.
     pub(super) fn source_line_range(
         &self,
         lo: usize,
@@ -730,23 +729,41 @@ impl App {
     ) -> Option<(usize, usize)> {
         let p = self.page.as_ref()?;
         let src = p.doc.source.as_str();
-        let mut range: Option<(usize, usize)> = None;
-        let mut add = |a: usize, b: usize| {
-            range = Some(range.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+        let mut bytes: Option<(usize, usize)> = None;
+        let mut add_bytes = |start, last| {
+            bytes = Some(bytes.map_or((start, last), |(lo, hi)| (lo.min(start), hi.max(last))));
         };
+        let mut lines: Option<(usize, usize)> = None;
+        let mut add_lines = |start, last| {
+            lines = Some(lines.map_or((start, last), |(lo, hi)| (lo.min(start), hi.max(last))));
+        };
+        let mut last_fold = None;
         for row in lo..=hi.min(self.last_row()) {
             let segs = self.row_segments(row);
             let a = segs.iter().map(|s| s.src.start).min();
             let b = segs.iter().map(|s| s.src.end).max();
             if let (Some(a), Some(b)) = (a, b) {
-                let last = b.saturating_sub(1).max(a);
-                add(line_of(src, a), line_of(src, last));
+                add_bytes(a, b.saturating_sub(1).max(a));
             } else if anchors && p.rendered.anchored.get(row).copied().unwrap_or(false) {
                 let l = p.rendered.source_lines[row];
-                add(l, l);
+                add_lines(l, l);
+            }
+            // A folded heading's underline or empty title can have no segments.
+            if !anchors
+                && let Some(h) = p.rendered.row_blocks.get(row).copied().flatten()
+                && Some(h) != last_fold
+                && p.folds.headings.contains(&h)
+                && let Some(body) = p.doc.section_body_range(h)
+            {
+                last_fold = Some(h);
+                add_bytes(p.doc.blocks[h].range().start, body.end.saturating_sub(1));
             }
         }
-        range
+        // Line numbers are monotonic in byte order, so only the extrema need scans.
+        if let Some((start, last)) = bytes {
+            add_lines(line_of(src, start), line_of(src, last));
+        }
+        lines
     }
 
     /// Linewise: the whole source lines rows `lo..=hi` were drawn from.
@@ -755,23 +772,7 @@ impl App {
             return String::new();
         };
         let src = &p.doc.source;
-        let mut range = self.source_line_range(lo, hi, false);
-        // A folded heading row (including its underline or an empty title)
-        // stands for its heading line through its whole section body (as in vim).
-        for row in lo..=hi.min(self.last_row()) {
-            let folded = p.rendered.row_blocks.get(row).copied().flatten();
-            if let Some(h) = folded.filter(|h| p.folds.headings.contains(h))
-                && let Some(body) = p.doc.section_body_range(h)
-            {
-                let h_start = line_of(src, p.doc.blocks[h].range().start);
-                let h_end = line_of(src, body.end.saturating_sub(1));
-                range = Some(match range {
-                    Some((a, b)) => (a.min(h_start), b.max(h_end)),
-                    None => (h_start, h_end),
-                });
-            }
-        }
-        let Some((a, b)) = range else {
+        let Some((a, b)) = self.source_line_range(lo, hi, false) else {
             return String::new();
         };
         let mut text = src[line_bytes(src, a, b)].to_string();
@@ -804,6 +805,11 @@ impl App {
 
     /// Screen spans of the visual selection, for drawing.
     pub fn selection_spans(&self) -> Vec<ScreenSpan> {
+        self.selection_spans_in(0..self.last_row() + 1)
+    }
+
+    /// Screen spans for the selected rows inside a viewport.
+    pub(crate) fn selection_spans_in(&self, rows: Range<usize>) -> Vec<ScreenSpan> {
         let (Some(s), Some(p)) = (self.selection(), &self.page) else {
             return Vec::new();
         };
@@ -813,7 +819,7 @@ impl App {
             s.anchor.col.max(s.cursor.col),
         );
         let mut out = Vec::new();
-        for row in lo.row..=hi.row.min(self.last_row()) {
+        for row in lo.row.max(rows.start)..(hi.row.min(self.last_row()) + 1).min(rows.end) {
             let Some(line) = p.rendered.lines.get(row) else {
                 break;
             };
