@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 use mdroots::syntax::{Field, Frontmatter};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Theme as SyntaxTheme};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_segmentation::UnicodeSegmentation;
@@ -17,6 +16,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::config::FoldLevel;
 use crate::doc::{self, AlertKind, Alignment, Block, CodePiece, Document, Inline, ListItem};
 use crate::theme::Palette;
+
+mod highlight;
+pub(crate) use highlight::HighlightCache;
+use highlight::{CodeKey, LineStyler};
 
 /// Render options and colours: the palette and the code-highlighting
 /// theme come from the `[theme]` config ([`crate::theme`]).
@@ -239,8 +242,21 @@ pub fn render(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
 /// folded marker row or (unfolded) the marker and one row per entry, and
 /// the headings in `folds` folded.
 pub fn render_page(doc: &Document, width: u16, theme: &Theme, folds: &FoldState) -> RenderedPage {
+    render_page_cached(doc, width, theme, folds, None)
+}
+
+/// [`render_page`], taking code-block styles from `cache` and adding new
+/// ones. The cache must only ever see this `theme`.
+pub(crate) fn render_page_cached(
+    doc: &Document,
+    width: u16,
+    theme: &Theme,
+    folds: &FoldState,
+    cache: Option<&mut HighlightCache>,
+) -> RenderedPage {
     let inlines = doc::inline_walker(doc);
     let mut r = Renderer::new(doc, width, theme, &inlines);
+    r.cache = cache;
     let mut fm_rows = 0..0;
     if let Some(fm) = &doc.fm {
         r.front_matter(fm, &doc.fm_fields, !folds.fm_folded);
@@ -286,8 +302,20 @@ pub fn render_with(
 /// Markdown syntax. Segments carry the index of the `doc.links` entry
 /// whose full range holds their bytes, so link actions work unchanged.
 pub fn render_raw(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
+    render_raw_cached(doc, width, theme, None)
+}
+
+/// [`render_raw`], taking the source's styles from `cache` or adding them.
+/// The cache must only ever see this `theme`.
+pub(crate) fn render_raw_cached(
+    doc: &Document,
+    width: u16,
+    theme: &Theme,
+    cache: Option<&mut HighlightCache>,
+) -> RenderedPage {
     let none = |_: Range<usize>| Vec::new();
     let mut r = Renderer::new(doc, width, theme, &none);
+    r.cache = cache;
     let line_rows = r.raw(&doc.links);
     let mut page = r.finish(doc);
     // Raw rows draw the source in byte order, including across wraps.
@@ -632,6 +660,8 @@ fn syntect_style(st: syntect::highlighting::Style) -> Style {
 struct Renderer<'a> {
     p: Palette,
     syntax: &'a SyntaxTheme,
+    /// Highlighting kept between layouts; `None` highlights afresh.
+    cache: Option<&'a mut HighlightCache>,
     src: &'a str,
     width: usize,
     inlines: &'a dyn Fn(Range<usize>) -> Vec<Inline>,
@@ -661,6 +691,7 @@ impl<'a> Renderer<'a> {
         Self {
             p: theme.palette,
             syntax: &theme.syntax,
+            cache: None,
             src,
             width: usize::from(width.max(1)),
             inlines,
@@ -1347,11 +1378,14 @@ impl<'a> Renderer<'a> {
         let syntax = lang
             .and_then(find_syntax)
             .unwrap_or_else(|| ss.find_syntax_plain_text());
-        let mut hl = HighlightLines::new(syntax, self.syntax);
         let fallback = Style::new().fg(self.p.green);
-        // Each line: its text and, per segment, (offset in text, source offset).
-        let mut lines: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
-        let mut cur: (String, Vec<(usize, usize)>) = Default::default();
+        // (offset in the line, source offset)
+        type Seg = (usize, usize);
+        // The joined text, and each line: its range in `text` and segments.
+        let mut text = String::new();
+        let mut lines: Vec<(Range<usize>, Vec<Seg>)> = Vec::new();
+        let mut start = 0;
+        let mut segs: Vec<Seg> = Vec::new();
         for CodePiece { pad, range } in pieces {
             let tab = if self.src.as_bytes().get(range.start.wrapping_sub(1)) == Some(&b'\t') {
                 range.start - 1
@@ -1359,38 +1393,37 @@ impl<'a> Renderer<'a> {
                 range.start
             };
             for _ in 0..*pad {
-                cur.1.push((cur.0.len(), tab));
-                cur.0.push(' ');
+                segs.push((text.len() - start, tab));
+                text.push(' ');
             }
             let mut at = range.start;
             for part in self.slice(range).split_inclusive('\n') {
-                cur.1.push((cur.0.len(), at));
-                cur.0.push_str(part);
+                segs.push((text.len() - start, at));
+                text.push_str(part);
                 at += part.len();
                 if part.ends_with('\n') {
-                    lines.push(std::mem::take(&mut cur));
+                    lines.push((start..text.len(), std::mem::take(&mut segs)));
+                    start = text.len();
                 }
             }
         }
-        if !cur.0.is_empty() {
-            lines.push(cur);
+        if start < text.len() {
+            lines.push((start..text.len(), segs));
         }
-        for (line, segs) in &lines {
+        let key = CodeKey::new(syntax, text);
+        let cached = self.cache.as_mut().and_then(|c| c.code(&key));
+        let budget = self.cache.as_ref().map(|c| c.code_budget(&key));
+        let mut styler = LineStyler::new(cached, budget, syntax, self.syntax);
+        for (range, segs) in &lines {
+            let line = &key.text()[range.clone()];
             let src_at = |j: usize| {
                 let (t, s) = segs[segs.partition_point(|&(t, _)| t <= j) - 1];
                 s + (j - t)
             };
             let mut cells = Vec::new();
-            let pieces = hl
-                .highlight_line(line, ss)
-                .map(|v| {
-                    v.into_iter()
-                        .map(|(st, s)| (syntect_style(st), s))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|_| vec![(fallback, line.as_str())]);
             let mut b = 0;
-            for (style, piece) in pieces {
+            for &(style, len) in styler.line(line, fallback) {
+                let piece = &line[b..b + len];
                 for (i, g) in piece.grapheme_indices(true) {
                     if !matches!(g, "\n" | "\r\n" | "\r") {
                         self.push_grapheme(&mut cells, g, src_at(b + i), style, None);
@@ -1399,6 +1432,9 @@ impl<'a> Renderer<'a> {
                 b += piece.len();
             }
             self.emit(cells, Some(src_at(0)));
+        }
+        if let (Some(cache), Some(styles)) = (&mut self.cache, styler.finish()) {
+            cache.insert_code(key, styles);
         }
     }
 
@@ -1410,7 +1446,11 @@ impl<'a> Renderer<'a> {
         let syntax = ss
             .find_syntax_by_name("Markdown")
             .unwrap_or_else(|| ss.find_syntax_plain_text());
-        let mut hl = HighlightLines::new(syntax, self.syntax);
+        let src = self.src;
+        let cached = self.cache.as_mut().and_then(|c| c.raw(syntax, src));
+        let budget = self.cache.as_ref().map(|c| c.raw_budget(src));
+        let mut styler = LineStyler::new(cached, budget, syntax, self.syntax);
+        let base = base_style(self.p);
         let mut links = links.iter().enumerate().peekable();
         let mut active: Vec<(usize, &Range<usize>)> = Vec::new();
         let mut offset = 0;
@@ -1422,18 +1462,11 @@ impl<'a> Renderer<'a> {
                     active.push((i, &link.range));
                 }
             }
-            let pieces = hl
-                .highlight_line(line, ss)
-                .map(|v| {
-                    v.into_iter()
-                        .map(|(st, s)| (syntect_style(st), s))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|_| vec![(base_style(self.p), line)]);
             let mut cells = Vec::new();
             let mut b = offset;
             let mut candidates = active.iter().peekable();
-            for (style, piece) in pieces {
+            for &(style, len) in styler.line(line, base) {
+                let piece = &src[b..b + len];
                 for (i, g) in piece.grapheme_indices(true) {
                     if matches!(g, "\n" | "\r\n" | "\r") {
                         continue;
@@ -1453,6 +1486,9 @@ impl<'a> Renderer<'a> {
             line_rows.push(self.lines.len());
             self.emit(cells, Some(offset));
             offset = end;
+        }
+        if let (Some(cache), Some(styles)) = (&mut self.cache, styler.finish()) {
+            cache.insert_raw(syntax, src, styles);
         }
         line_rows
     }

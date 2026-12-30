@@ -63,33 +63,31 @@ pub(super) fn fold_keys(doc: &Document, folds: &FoldState) -> Vec<FoldKey> {
         .collect()
 }
 
+/// Folds of `doc` from saved state: headings are matched by [`FoldKey`],
+/// unmatched ones start unfolded.
+pub(super) fn folds_from_keys(doc: &Document, fm_folded: bool, keys: &[FoldKey]) -> FoldState {
+    let headings = if keys.is_empty() {
+        Default::default()
+    } else {
+        let wanted: std::collections::HashSet<&FoldKey> = keys.iter().collect();
+        doc.top_level_fold_keys()
+            .into_iter()
+            .filter(|(i, k)| foldable(doc, *i) && wanted.contains(k))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    FoldState {
+        fm_folded,
+        headings,
+    }
+}
+
 impl App {
     /// Whether the current page's front matter is expanded.
     pub fn front_matter_expanded(&self) -> bool {
         self.page
             .as_ref()
             .is_some_and(|p| p.doc.front_matter.is_some() && !p.folds.fm_folded)
-    }
-
-    /// Set the current page's folds from saved state, without laying out:
-    /// headings are matched by [`FoldKey`], unmatched ones start unfolded.
-    pub(super) fn set_folds_from_keys(&mut self, fm_folded: bool, keys: &[FoldKey]) {
-        let Some(p) = &mut self.page else { return };
-        let headings = if keys.is_empty() {
-            Default::default()
-        } else {
-            let wanted: std::collections::HashSet<&FoldKey> = keys.iter().collect();
-            p.doc
-                .top_level_fold_keys()
-                .into_iter()
-                .filter(|(i, k)| foldable(&p.doc, *i) && wanted.contains(k))
-                .map(|(i, _)| i)
-                .collect()
-        };
-        p.folds = FoldState {
-            fm_folded,
-            headings,
-        };
     }
 
     fn fold_where(&self) -> Option<Where> {

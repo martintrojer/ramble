@@ -43,7 +43,7 @@ pub mod textbox;
 mod visual;
 mod watch;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ use crossterm::event::{KeyEvent, MouseEvent};
 use crate::config::Config;
 use crate::doc::Document;
 use crate::nav::History;
-use crate::render::{RenderedPage, Theme};
+use crate::render::{HighlightCache, RenderedPage, Theme};
 use crate::theme;
 
 pub use clue::{CLUE_DELAY, ClueRow};
@@ -205,8 +205,12 @@ pub struct App {
     theme: Theme,
     size: (u16, u16),
     page: Option<Page>,
-    /// Grapheme cells per rendered row of the current page.
-    rows: Vec<Vec<Cell>>,
+    /// Grapheme cells per rendered row of the current page, each computed
+    /// on first use ([`App::cells`]); replaced with every layout.
+    rows: Vec<OnceCell<Vec<Cell>>>,
+    /// Syntax highlighting kept between layouts and pages. Holds styles of
+    /// `theme`, which never changes.
+    highlight: RefCell<HighlightCache>,
     placeholder: Option<&'static str>,
     cursor: Cursor,
     /// Desired column for vertical motions (`usize::MAX` after `$`).
@@ -317,6 +321,7 @@ impl App {
             size,
             page: None,
             rows: Vec::new(),
+            highlight: Default::default(),
             placeholder: None,
             cursor: Cursor::default(),
             want_col: 0,
@@ -370,7 +375,7 @@ impl App {
         match opts.target {
             StartTarget::File(path) => app.open_file(&path)?,
             StartTarget::Dir(_) => app.placeholder = Some(NO_FILE_MESSAGE),
-            StartTarget::Stdin(text) => app.open_stdin(Arc::new(text)),
+            StartTarget::Stdin(text) => app.open_stdin(Arc::new(text), None),
         }
         app.sync_tree();
         app.sidebar_relayout(false);

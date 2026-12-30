@@ -327,11 +327,11 @@ impl App {
     /// Whether rendered `row` stands for source: drawn text, or a source
     /// anchor (blank code lines, empty raw lines). Separators do not.
     pub(super) fn row_has_source(&self, row: usize) -> bool {
-        !self.cells(row).is_empty()
-            || self
-                .page
-                .as_ref()
-                .is_some_and(|p| p.rendered.anchored.get(row).copied().unwrap_or(false))
+        // `anchored` first: it answers ordinary rows without their cells.
+        self.page
+            .as_ref()
+            .is_some_and(|p| p.rendered.anchored.get(row).copied().unwrap_or(false))
+            || !self.cells(row).is_empty()
     }
 
     /// Rendered rows showing each line comment of the current file, in

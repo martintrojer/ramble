@@ -14,7 +14,7 @@ pub(super) enum Class {
 }
 
 /// One grapheme on a rendered row.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Cell {
     col: usize,
     class: Class,
@@ -93,8 +93,14 @@ impl App {
             .map_or(0, |i| cells[i].col)
     }
 
+    /// The grapheme cells of `row`, computed on first use; empty past the
+    /// last row or with no page.
     pub(super) fn cells(&self, row: usize) -> &[Cell] {
-        self.rows.get(row).map_or(&[], Vec::as_slice)
+        let line = self.page.as_ref().and_then(|p| p.rendered.lines.get(row));
+        match (self.rows.get(row), line) {
+            (Some(cells), Some(line)) => cells.get_or_init(|| row_cells(line)),
+            _ => &[],
+        }
     }
 
     pub(super) fn cell_index(&self, row: usize, col: usize) -> usize {

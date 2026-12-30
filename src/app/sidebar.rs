@@ -1655,7 +1655,7 @@ impl App {
         // brings it back.
         let peeked = self.sidebar.peeked;
         self.sidebar_peek_close();
-        if !self.open_bytes(path, &bytes) {
+        if !self.open_bytes(path, &bytes, None) {
             if peeked {
                 self.sidebar_peek_open();
                 self.focus_pane(Focus::Files);

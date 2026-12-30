@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::page::PageView;
 use super::{App, Effect};
 use crate::doc::LinkKind;
 use crate::nav::{self, Entry, PageRef, Target};
@@ -125,7 +126,7 @@ impl App {
             return;
         };
         let here = self.entry();
-        if !self.open_bytes(&path, &bytes) {
+        if !self.open_bytes(&path, &bytes, None) {
             return;
         }
         if let Some(e) = here {
@@ -242,24 +243,27 @@ impl App {
 
     /// Show the entry's page with its cursor (by source byte) and scroll.
     pub(super) fn restore(&mut self, e: &Entry) -> Result<(), String> {
+        // The entry's folds replace the config default.
+        let view = PageView {
+            raw: e.raw,
+            fm_folded: e.fm_folded,
+            folded_headings: e.folded_headings.clone(),
+        };
         match &e.page {
             PageRef::File(path) => {
                 let bytes =
                     std::fs::read(path).map_err(|_| format!("No such file: {}", path.display()))?;
-                if !self.open_bytes(path, &bytes) {
+                if !self.open_bytes(path, &bytes, Some(&view)) {
                     return Err("looks binary".into());
                 }
             }
-            PageRef::Stdin(text) => self.open_stdin(text.clone()),
+            PageRef::Stdin(text) => self.open_stdin(text.clone(), Some(&view)),
         }
         if let Some(m) = e.sidebar
             && m != self.sidebar_mode()
         {
             self.set_sidebar_mode(m);
         }
-        // Always re-render: the entry's folds replace the config default.
-        self.set_folds_from_keys(e.fm_folded, &e.folded_headings);
-        self.relayout_raw(e.raw);
         // The layout may differ from when the entry was made (resize,
         // sidebar width): place the cursor by its source byte, at the same
         // screen row.
