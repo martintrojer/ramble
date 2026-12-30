@@ -199,14 +199,14 @@ pub struct RenderedPage {
 
 /// Lay out `doc` at `width` columns, front matter left out (print mode).
 pub fn render(doc: &Document, width: u16, theme: &Theme) -> RenderedPage {
-    render_with(doc, width, theme, &|r| doc::inlines(doc, r))
+    render_with(doc, width, theme, &doc::inline_walker(doc))
 }
 
 /// [`render`] for the normal view: front matter, if any, first, as a
 /// folded marker row or (unfolded) the marker and one row per entry, and
 /// the headings in `folds` folded.
 pub fn render_page(doc: &Document, width: u16, theme: &Theme, folds: &FoldState) -> RenderedPage {
-    let inlines = |r| doc::inlines(doc, r);
+    let inlines = doc::inline_walker(doc);
     let mut r = Renderer::new(doc, width, theme, &inlines);
     let mut fm_rows = 0..0;
     if let Some(fm) = &doc.fm {
