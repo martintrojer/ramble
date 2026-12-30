@@ -173,9 +173,14 @@ impl App {
         &self.search.hits
     }
 
+    /// Resume search navigation from the cursor's screen position.
+    pub(super) fn reset_search_last_hit(&mut self) {
+        self.search.last_hit = None;
+    }
+
     /// Recompute hits from the pattern and the current source.
     pub(super) fn refresh_search(&mut self) {
-        self.search.last_hit = None;
+        self.reset_search_last_hit();
         self.search.hits = match &self.page {
             Some(p) => {
                 let map = &p.rendered.srcmap;
