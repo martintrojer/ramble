@@ -813,6 +813,45 @@ fn search_count_preserves_source_hit_identity_on_combining_marks() {
 }
 
 #[test]
+fn counted_search_preserves_shared_cells_across_nested_folds() {
+    let src = "A a\u{0301}\n\n## S\n\n### Nested\n\n\
+               B b\u{0301}\u{0301}\n\nC c\u{0301}\u{0301}\n\n\
+               ## T\n\nD d\u{0301}\n\nE e\u{0301}\n";
+    let (_d, mut app) = app_with(src, fold2);
+    keys(&mut app, "/\u{0301}");
+    enter(&mut app);
+    assert_eq!(app.cursor().row, find(&app, "A "));
+    assert!(folded(&app, "S") && folded(&app, "T"));
+    keys(&mut app, "5n");
+    assert_eq!(app.cursor().row, find(&app, "D "));
+    assert_eq!(app.cursor().col, 2);
+    assert!(app.page().unwrap().folds.headings.is_empty());
+    keys(&mut app, "5N");
+    assert_eq!(app.cursor().row, find(&app, "A "));
+    assert_eq!(app.cursor().col, 2);
+}
+
+#[test]
+fn raw_search_wrap_skips_undrawn_hits_in_a_retained_fold() {
+    let src = "## S\n\n\u{0301}\n\nA a\u{0301}\n\nB b\u{0301}\n\n\u{0301}\n";
+    let (_d, mut app) = app_with(src, fold2);
+    let folds = app.page().unwrap().folds.clone();
+    assert!(folded(&app, "S"));
+    keys(&mut app, "gR/\u{0301}");
+    enter(&mut app);
+    assert_eq!(app.search_hits().len(), 4, "the fold retains undrawn hits");
+    assert_eq!(app.search_highlights().len(), 2);
+    assert_eq!(app.cursor().row, find(&app, "A "));
+    keys(&mut app, "N");
+    assert_eq!(app.cursor().row, find(&app, "B "));
+    assert!(app.status().contains("continuing at BOTTOM"));
+    keys(&mut app, "n");
+    assert_eq!(app.cursor().row, find(&app, "A "));
+    assert!(app.status().contains("continuing at TOP"));
+    assert_eq!(app.page().unwrap().folds, folds);
+}
+
+#[test]
 fn review_jump_keeps_reflowed_lines_distinct_and_backward_from_underline_never_jumps_forward() {
     use debrief_review::{Comment, Review};
     let dir = tempfile::tempdir().unwrap();

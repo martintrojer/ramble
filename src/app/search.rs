@@ -3,12 +3,57 @@
 
 use std::ops::Range;
 
-use super::page::drawn_graphemes;
-use super::{App, Mode};
-use crate::render::{ScreenSpan, SrcMap};
+use super::page::{Drawn, drawn_graphemes};
+use super::{App, Mode, Page};
+use crate::render::{ScreenSpan, Segment, SrcMap};
 
-/// A hit and its screen position.
-type Placed = (Range<usize>, (usize, usize));
+enum HitPosition<'a> {
+    Drawn(&'a Segment),
+    Folded(usize),
+}
+
+#[derive(Debug, Clone)]
+struct FoldedBody {
+    range: Range<usize>,
+    // Raw view retains folds but has no heading block rows.
+    last_row: Option<usize>,
+}
+
+fn folded_bodies(page: &Page) -> Vec<FoldedBody> {
+    let mut bodies: Vec<FoldedBody> = Vec::new();
+    // The renderer emits top-level blocks in index order.
+    let mut rows = page
+        .rendered
+        .row_blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &block)| block.map(|b| (row, b)))
+        .peekable();
+    for &heading in &page.folds.headings {
+        let Some(range) = page.doc.section_body_range(heading) else {
+            continue;
+        };
+        // Ascending heading order puts each outer fold before its children.
+        if bodies.last().is_some_and(|b| range.start < b.range.end) {
+            continue;
+        }
+        let mut last_row = None;
+        if !page.raw {
+            while let Some((row, block)) = rows.next_if(|&(_, block)| block <= heading) {
+                if block == heading {
+                    last_row = Some(row);
+                }
+            }
+        }
+        bodies.push(FoldedBody { range, last_row });
+    }
+    bodies
+}
+
+fn folded_body_at(bodies: &[FoldedBody], byte: usize) -> Option<&FoldedBody> {
+    let i = bodies.partition_point(|b| b.range.end <= byte);
+    bodies.get(i).filter(|b| b.range.start <= byte)
+}
 
 /// Search state of the current page.
 #[derive(Debug, Clone, Default)]
@@ -19,8 +64,10 @@ pub(super) struct Search {
     whole_word: bool,
     /// Direction of the last search: `/` and `*` forward.
     forward: bool,
-    /// Matches in the page source, in order. Only drawn bytes count.
+    /// Drawn or folded matches in source order, without overlap.
     hits: Vec<Range<usize>>,
+    /// Outermost folded bodies in source order, without overlap.
+    folded: Vec<FoldedBody>,
     /// The prompt text while typing; `None` outside search mode.
     prompt: Option<String>,
     /// Pattern, whole-word flag and direction before the prompt opened
@@ -111,39 +158,42 @@ fn char_at(map: &SrcMap, src: &str, row: usize, col: usize) -> Option<usize> {
 /// Screen spans drawn from `range` of `src`, trimmed to the columns of
 /// `range` within each segment (a hit across a wrap yields one span per
 /// row).
-pub(super) fn hit_spans(map: &SrcMap, src: &str, range: &Range<usize>) -> Vec<ScreenSpan> {
-    map.segments
-        .iter()
-        .filter(|s| s.src.start < range.end && range.start < s.src.end)
-        .map(|s| {
-            let cols = s.span.col_end - s.span.col_start;
-            let len = (s.src.end - s.src.start).max(1);
-            let at = |b: usize| s.span.col_start + (b - s.src.start) * cols / len;
-            let (a, b) = match drawn_graphemes(src, s) {
-                Some(gs) => {
-                    let mut hit = gs
-                        .iter()
-                        .filter(|g| g.src.start < range.end && range.start < g.src.end);
-                    let first = hit.next();
-                    let last = hit.next_back().or(first);
-                    (
-                        first.map_or(s.span.col_start, |g| g.col),
-                        last.map_or(s.span.col_start, |g| g.col + g.w),
-                    )
-                }
-                None => (
-                    at(range.start.max(s.src.start)),
-                    at(range.end.min(s.src.end)),
-                ),
-            };
-            let a = a.min(s.span.col_end.saturating_sub(1));
-            ScreenSpan {
-                row: s.span.row,
-                col_start: a,
-                col_end: b.max(a + 1).min(s.span.col_end),
-            }
-        })
-        .collect()
+pub(super) fn hit_spans<'a>(
+    map: &'a SrcMap,
+    src: &'a str,
+    range: &'a Range<usize>,
+) -> impl Iterator<Item = ScreenSpan> + 'a {
+    map.segments_for(range.clone())
+        .map(|s| hit_span(s, range, drawn_graphemes(src, s).as_deref()))
+}
+
+fn hit_span(s: &Segment, range: &Range<usize>, graphemes: Option<&[Drawn]>) -> ScreenSpan {
+    let cols = s.span.col_end - s.span.col_start;
+    let len = (s.src.end - s.src.start).max(1);
+    let at = |b: usize| s.span.col_start + (b - s.src.start) * cols / len;
+    let (a, b) = match graphemes {
+        Some(gs) => {
+            let mut hit = gs
+                .iter()
+                .filter(|g| g.src.start < range.end && range.start < g.src.end);
+            let first = hit.next();
+            let last = hit.next_back().or(first);
+            (
+                first.map_or(s.span.col_start, |g| g.col),
+                last.map_or(s.span.col_start, |g| g.col + g.w),
+            )
+        }
+        None => (
+            at(range.start.max(s.src.start)),
+            at(range.end.min(s.src.end)),
+        ),
+    };
+    let a = a.min(s.span.col_end.saturating_sub(1));
+    ScreenSpan {
+        row: s.span.row,
+        col_start: a,
+        col_end: b.max(a + 1).min(s.span.col_end),
+    }
 }
 
 impl App {
@@ -168,6 +218,37 @@ impl App {
             .collect()
     }
 
+    /// Search highlights on the rows the content view will draw.
+    pub(crate) fn search_highlights_in(&self, rows: Range<usize>) -> Vec<ScreenSpan> {
+        let Some(p) = &self.page else {
+            return Vec::new();
+        };
+        let hits = &self.search.hits;
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let segments = &p.rendered.srcmap.segments;
+        let lo = segments.partition_point(|s| s.span.row < rows.start);
+        let hi = segments.partition_point(|s| s.span.row < rows.end);
+        let mut spans = Vec::new();
+        for s in &segments[lo..hi] {
+            let lo = hits.partition_point(|h| h.end <= s.src.start);
+            let hi = hits.partition_point(|h| h.start < s.src.end);
+            if lo == hi {
+                continue;
+            }
+            let graphemes = drawn_graphemes(&p.doc.source, s);
+            // Segments never share cells. Keep hits within each segment in
+            // source order so shared cells get the same last paint.
+            spans.extend(
+                hits[lo..hi]
+                    .iter()
+                    .map(|h| hit_span(s, h, graphemes.as_deref())),
+            );
+        }
+        spans
+    }
+
     /// Search hits as source byte ranges.
     pub fn search_hits(&self) -> &[Range<usize>] {
         &self.search.hits
@@ -181,25 +262,23 @@ impl App {
     /// Recompute hits from the pattern and the current source.
     pub(super) fn refresh_search(&mut self) {
         self.reset_search_last_hit();
-        self.search.hits = match &self.page {
-            Some(p) => {
-                let map = &p.rendered.srcmap;
-                let folded: Vec<Range<usize>> = p
-                    .folds
-                    .headings
-                    .iter()
-                    .filter_map(|&i| p.doc.section_body_range(i))
-                    .collect();
-                find_all(&p.doc.source, &self.search.pattern, self.search.whole_word)
-                    .into_iter()
-                    .filter(|h| {
-                        !map.spans_for(h.clone()).is_empty()
-                            || folded.iter().any(|r| r.start <= h.start && h.end <= r.end)
-                    })
-                    .collect()
-            }
-            None => Vec::new(),
+        self.search.hits.clear();
+        self.search.folded.clear();
+        let Some(p) = self
+            .page
+            .as_ref()
+            .filter(|_| !self.search.pattern.is_empty())
+        else {
+            return;
         };
+        let map = &p.rendered.srcmap;
+        self.search.folded = folded_bodies(p);
+        self.search.hits = find_all(&p.doc.source, &self.search.pattern, self.search.whole_word);
+        self.search.hits.retain(|h| {
+            map.segments_for(h.clone()).next().is_some()
+                || folded_body_at(&self.search.folded, h.start)
+                    .is_some_and(|b| h.end <= b.range.end)
+        });
     }
 
     /// `/` (forward) or `?`: open the prompt.
@@ -298,7 +377,7 @@ impl App {
         if !forward
             && let Some(p) = &self.page
             && let Some(s) =
-                hit_spans(&p.rendered.srcmap, &p.doc.source, &(start..start + 1)).first()
+                hit_spans(&p.rendered.srcmap, &p.doc.source, &(start..start + 1)).next()
         {
             self.cursor.row = s.row;
             self.cursor.col = s.col_start;
@@ -337,22 +416,64 @@ impl App {
     /// Screen position of hit `h` for ordering: its first drawn cell, or
     /// (hidden in a folded heading) after the last row belonging to that
     /// folded heading block. `None` for undrawn syntax outside any fold.
-    fn hit_pos(&self, h: &Range<usize>) -> Option<(usize, usize)> {
+    fn hit_pos(&self, h: &Range<usize>) -> Option<HitPosition<'_>> {
         let p = self.page.as_ref()?;
-        if let Some(s) = hit_spans(&p.rendered.srcmap, &p.doc.source, h).first() {
-            return Some((s.row, s.col_start));
+        if let Some(s) = p.rendered.srcmap.segments_for(h.clone()).next() {
+            return Some(HitPosition::Drawn(s));
         }
-        let fold = p.folds.headings.iter().find(|&&i| {
-            p.doc
-                .section_body_range(i)
-                .is_some_and(|r| r.contains(&h.start))
-        })?;
-        let row = p
-            .rendered
-            .row_blocks
-            .iter()
-            .rposition(|b| *b == Some(*fold))?;
-        Some((row, usize::MAX))
+        let row = folded_body_at(&self.search.folded, h.start)?.last_row?;
+        Some(HitPosition::Folded(row))
+    }
+
+    fn next_search_hit(
+        &self,
+        after: Option<usize>,
+        cur: (usize, usize),
+        forward: bool,
+    ) -> Option<(Range<usize>, bool)> {
+        let src = &self.page.as_ref()?.doc.source;
+        let hits = &self.search.hits;
+        let candidates = match after {
+            Some(b) if forward => &hits[hits.partition_point(|h| h.start <= b)..],
+            Some(b) => &hits[..hits.partition_point(|h| h.start < b)],
+            None => hits,
+        };
+        let ahead = |h: &&Range<usize>| {
+            let Some(pos) = self.hit_pos(h) else {
+                return false;
+            };
+            if after.is_some() {
+                return true;
+            }
+            let order = match pos {
+                HitPosition::Drawn(s) => s.span.row.cmp(&cur.0).then_with(|| {
+                    hit_span(s, h, drawn_graphemes(src, s).as_deref())
+                        .col_start
+                        .cmp(&cur.1)
+                }),
+                HitPosition::Folded(row) => (row, usize::MAX).cmp(&cur),
+            };
+            if forward {
+                order.is_gt()
+            } else {
+                order.is_lt()
+            }
+        };
+        let next = if forward {
+            candidates.iter().find(ahead)
+        } else {
+            candidates.iter().rfind(ahead)
+        };
+        if let Some(h) = next {
+            return Some((h.clone(), false));
+        }
+        let placed = |h: &&Range<usize>| self.hit_pos(h).is_some();
+        let wrap = if forward {
+            hits.iter().find(placed)
+        } else {
+            hits.iter().rfind(placed)
+        };
+        wrap.map(|h| (h.clone(), true))
     }
 
     /// `n` / `N`, `count` times, over the hits in source order. A hit in a
@@ -386,38 +507,15 @@ impl App {
                 .map(|(r, _)| r.start);
             let mut found = None;
             for _ in 0..=self.search.hits.len() {
-                let mut hits: Vec<Placed> = self
-                    .search
-                    .hits
-                    .iter()
-                    .filter_map(|h| Some((h.clone(), self.hit_pos(h)?)))
-                    .collect();
-                hits.sort_by_key(|(h, _)| h.start);
-                let ahead = |(h, pos): &&Placed| match after {
-                    Some(b) if forward => h.start > b,
-                    Some(b) => h.start < b,
-                    None if forward => *pos > cur,
-                    None => *pos < cur,
-                };
-                let next = if forward {
-                    hits.iter().find(ahead)
-                } else {
-                    hits.iter().rev().find(ahead)
-                };
-                let (h, wrap) = match next {
-                    Some((h, _)) => (h.clone(), false),
-                    None => match if forward { hits.first() } else { hits.last() } {
-                        Some((h, _)) => (h.clone(), true),
-                        None => break,
-                    },
+                let Some((h, wrap)) = self.next_search_hit(after, cur, forward) else {
+                    break;
                 };
                 wrapped |= wrap;
                 let hidden = self.unfold_to_byte(h.start);
-                let drawn = self.page.as_ref().and_then(|p| {
-                    hit_spans(&p.rendered.srcmap, &p.doc.source, &h)
-                        .into_iter()
-                        .next()
-                });
+                let drawn = self
+                    .page
+                    .as_ref()
+                    .and_then(|p| hit_spans(&p.rendered.srcmap, &p.doc.source, &h).next());
                 if let Some(s) = drawn {
                     found = Some((h, s.row, s.col_start));
                     break;
@@ -478,16 +576,12 @@ mod tests {
             },
             link: None,
         };
-        let map = SrcMap {
-            segments: vec![seg(4)],
-        };
+        let map = SrcMap::new(vec![seg(4)]);
         assert_eq!(map.source_at(0, 1), Some(1), "scaled byte inside \"é\"");
         assert_eq!(char_at(&map, src, 0, 1), Some(0));
         assert_eq!(char_at(&map, src, 0, 3), Some(4));
         // Widths add up: each column maps to its own grapheme.
-        let map = SrcMap {
-            segments: vec![seg(3)],
-        };
+        let map = SrcMap::new(vec![seg(3)]);
         assert_eq!(char_at(&map, src, 0, 1), Some(2));
         assert_eq!(char_at(&map, src, 0, 9), Some(4), "past the end snaps");
     }

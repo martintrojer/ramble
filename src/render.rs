@@ -71,25 +71,56 @@ pub struct Segment {
 /// Two-way map between source byte ranges and screen spans.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SrcMap {
-    /// Sorted by (row, col_start).
+    /// Sorted by (row, col_start). Built together with the source index.
     pub segments: Vec<Segment>,
+    max_end: Vec<usize>,
+    min_start: Vec<usize>,
 }
 
 impl SrcMap {
+    /// Build a map from non-overlapping segments in screen order.
+    pub fn new(segments: Vec<Segment>) -> Self {
+        let mut max_end = Vec::with_capacity(segments.len());
+        let mut end = 0;
+        for seg in &segments {
+            end = end.max(seg.src.end);
+            max_end.push(end);
+        }
+        let mut min_start = vec![usize::MAX; segments.len()];
+        let mut start = usize::MAX;
+        for (i, seg) in segments.iter().enumerate().rev() {
+            start = start.min(seg.src.start);
+            min_start[i] = start;
+        }
+        Self {
+            segments,
+            max_end,
+            min_start,
+        }
+    }
+
+    /// Segments overlapping `src`, in screen order. An empty range queries
+    /// the byte at its start, as needed for links with empty labels.
+    pub fn segments_for(&self, src: Range<usize>) -> impl Iterator<Item = &Segment> {
+        let a = src.start;
+        let b = if src.is_empty() {
+            a.saturating_add(1)
+        } else {
+            src.end
+        };
+        // Source ranges can run backwards on screen (e.g. wrapped tables).
+        // Prefix maxima and suffix minima bound the scan in screen order.
+        let lo = self.max_end.partition_point(|&end| end <= a);
+        let hi = self.min_start.partition_point(|&start| start < b);
+        self.segments[lo..lo.max(hi)]
+            .iter()
+            .filter(move |s| s.src.start < b && a < s.src.end)
+    }
+
     /// Screen spans drawn from any byte in `src`. Empty when none of
     /// those bytes is drawn.
     pub fn spans_for(&self, src: Range<usize>) -> Vec<ScreenSpan> {
-        self.segments
-            .iter()
-            .filter(|s| {
-                if src.is_empty() {
-                    s.src.contains(&src.start)
-                } else {
-                    s.src.start < src.end && src.start < s.src.end
-                }
-            })
-            .map(|s| s.span)
-            .collect()
+        self.segments_for(src).map(|s| s.span).collect()
     }
 
     /// The source byte drawn at (row, col), or the nearest drawn byte on
@@ -660,9 +691,7 @@ impl<'a> Renderer<'a> {
         RenderedPage {
             width: self.width as u16,
             lines: self.lines,
-            srcmap: SrcMap {
-                segments: self.segments,
-            },
+            srcmap: SrcMap::new(self.segments),
             source_lines: self.source_lines,
             anchored: self.anchored,
             fm_rows: 0..0,
