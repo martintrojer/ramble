@@ -75,6 +75,29 @@ pub fn position_to_byte(source: &str, pos: Position, enc: Encoding) -> usize {
     start + to_byte(&source[start..end], pos.character, enc)
 }
 
+/// The line starts of one source, so that converting many positions scans it
+/// only once.
+#[derive(Debug, Clone)]
+pub struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    pub fn new(source: &str) -> LineIndex {
+        let after_newlines = source.match_indices('\n').map(|(i, _)| i + 1);
+        LineIndex(std::iter::once(0).chain(after_newlines).collect())
+    }
+
+    /// [`position_to_byte`] for the `source` this index was built from.
+    pub fn position_to_byte(&self, source: &str, pos: Position, enc: Encoding) -> usize {
+        let line = pos.line as usize;
+        let Some(&start) = self.0.get(line) else {
+            return source.len();
+        };
+        // The next line starts one past this line's '\n'.
+        let end = self.0.get(line + 1).map_or(source.len(), |next| next - 1);
+        start + to_byte(&source[start..end], pos.character, enc)
+    }
+}
+
 /// LSP position of `byte` in `source` (clamped, rounded down to a char start).
 pub fn byte_to_position(source: &str, byte: usize, enc: Encoding) -> Position {
     let b = floor_char_boundary(source, byte);

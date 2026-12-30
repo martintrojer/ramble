@@ -23,8 +23,8 @@ use super::App;
 use crate::config::{PositionEncoding, ServerConfig, ServerKind};
 use crate::doc::LinkKind;
 use crate::lsp::{
-    Client, Encoding, Kind, LspEvent, ServerSpec, byte_to_position, canonical_uri,
-    position_to_byte, select_server, uri_to_path,
+    Client, Encoding, Kind, LineIndex, LspEvent, ServerSpec, byte_to_position, canonical_uri,
+    select_server, uri_to_path,
 };
 use crate::nav::{self, Target};
 
@@ -421,25 +421,24 @@ impl App {
                     return;
                 };
                 let src = &page.doc.source;
+                let lines = LineIndex::new(src);
                 self.lsp.diagnostics = diagnostics
                     .iter()
                     .map(|d| {
-                        position_to_byte(src, d.range.start, enc)
-                            ..position_to_byte(src, d.range.end, enc)
+                        lines.position_to_byte(src, d.range.start, enc)
+                            ..lines.position_to_byte(src, d.range.end, enc)
                     })
                     .collect();
+                let mut by_start = self.lsp.diagnostics.clone();
+                by_start.sort_by_key(|r| r.start);
+                let diagnosed = Overlaps::new(by_start.iter());
                 self.lsp.broken = page
                     .doc
                     .links
                     .iter()
                     .enumerate()
                     .filter(|(_, link)| link.kind != LinkKind::CodePath)
-                    .filter(|(_, link)| {
-                        self.lsp
-                            .diagnostics
-                            .iter()
-                            .any(|r| overlaps(r, &link.range))
-                    })
+                    .filter(|(_, link)| diagnosed.first(&link.range).is_some())
                     .map(|(i, _)| i)
                     .collect();
             }
@@ -528,25 +527,36 @@ impl App {
         };
         let Some(page) = &self.page else { return };
         let src = &page.doc.source;
+        let lines = LineIndex::new(src);
+        // `doc.links` is sorted by start, so these are too.
+        let (indices, ranges): (Vec<usize>, Vec<&Range<usize>>) = page
+            .doc
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.kind != LinkKind::CodePath)
+            .map(|(i, l)| (i, &l.range))
+            .unzip();
+        let links = Overlaps::new(ranges.into_iter());
+        // Resolving a target touches the filesystem: once per URI and reply.
+        let mut paths: HashMap<&str, Option<PathBuf>> = HashMap::new();
         for dl in v.as_array().into_iter().flatten() {
             let Ok(range) = serde_json::from_value::<lsp_types::Range>(dl["range"].clone()) else {
                 continue;
             };
-            let Some(path) = dl["target"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .and_then(|u| uri_to_path(&u))
-            else {
+            let Some(target) = dl["target"].as_str() else {
                 continue;
             };
-            let r = position_to_byte(src, range.start, enc)..position_to_byte(src, range.end, enc);
-            let matched = page
-                .doc
-                .links
-                .iter()
-                .position(|l| l.kind != LinkKind::CodePath && overlaps(&r, &l.range));
-            if let Some(i) = matched {
-                self.lsp.targets.insert(i, path);
+            let r = lines.position_to_byte(src, range.start, enc)
+                ..lines.position_to_byte(src, range.end, enc);
+            let Some(k) = links.first(&r) else {
+                continue;
+            };
+            let path = paths
+                .entry(target)
+                .or_insert_with(|| target.parse().ok().and_then(|u| uri_to_path(&u)));
+            if let Some(path) = path {
+                self.lsp.targets.insert(indices[k], path.clone());
             }
         }
     }
@@ -781,10 +791,59 @@ impl App {
     }
 }
 
-fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
-    a.start < b.end && b.start < a.end
+/// Ranges sorted by start, for overlap queries (`a.start < b.end &&
+/// b.start < a.end`, also for empty and inverted ranges): each entry is a
+/// start and the largest end up to and including it.
+struct Overlaps(Vec<(usize, usize)>);
+
+impl Overlaps {
+    fn new<'a>(sorted: impl Iterator<Item = &'a Range<usize>>) -> Self {
+        let mut max_end = 0;
+        let v: Vec<_> = sorted
+            .map(|r| {
+                max_end = max_end.max(r.end);
+                (r.start, max_end)
+            })
+            .collect();
+        debug_assert!(v.is_sorted_by_key(|&(start, _)| start));
+        Overlaps(v)
+    }
+
+    /// Position of the first range overlapping `q`.
+    fn first(&self, q: &Range<usize>) -> Option<usize> {
+        // The first range ending past `q.start`. If it starts at or after
+        // `q.end`, so does every later one.
+        let k = self.0.partition_point(|&(_, max_end)| max_end <= q.start);
+        self.0
+            .get(k)
+            .is_some_and(|&(start, _)| start < q.end)
+            .then_some(k)
+    }
 }
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every pair of nested, adjacent, empty and inverted ranges over a small
+    /// domain agrees with the linear search.
+    #[test]
+    fn overlaps_first_matches_a_linear_search() {
+        let all: Vec<Range<usize>> = (0..5).flat_map(|s| (0..5).map(move |e| s..e)).collect();
+        for a in &all {
+            for b in &all {
+                let mut set = [a, b];
+                set.sort_by_key(|r| r.start);
+                let index = Overlaps::new(set.into_iter());
+                for q in &all {
+                    let linear = set.iter().position(|r| r.start < q.end && q.start < r.end);
+                    assert_eq!(index.first(q), linear, "{set:?} {q:?}");
+                }
+            }
+        }
+    }
 }
